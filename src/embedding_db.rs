@@ -610,15 +610,9 @@ impl Int8EmbeddingDb {
                     return None;
                 }
                 let raw = &map[off + SLOT_META_LEN..off + SLOT_META_LEN + d_out];
-                let mut acc = 0i32;
-                let mut doc_sq = 0i32;
-                for i in 0..d_out {
-                    let dv = raw[i] as i8 as i32;
-                    acc += (q_i8[i] as i32) * dv;
-                    if renorm {
-                        doc_sq += dv * dv;
-                    }
-                }
+                let doc_i8 =
+                    unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const i8, d_out) };
+                let (acc, doc_sq) = crate::simd::dot_i8_i8_raw(&q_i8, doc_i8, renorm);
                 let sim = if renorm {
                     if doc_sq == 0 {
                         0.0
@@ -664,23 +658,14 @@ fn dot_i8_f32(q: &[i8], scale: f32, w: &[f32], renorm_prefix: bool) -> f32 {
     if scale == 0.0 {
         return 0.0;
     }
-    let mut acc = 0.0f32;
+    let (acc, sq) = crate::simd::dot_i8_f32_raw(q, w, renorm_prefix);
     if renorm_prefix {
-        let mut sq = 0i32;
-        for i in 0..q.len() {
-            let qi = q[i] as i32;
-            acc += (qi as f32) * w[i];
-            sq += qi * qi;
-        }
         if sq == 0 {
             0.0
         } else {
             acc / (sq as f32).sqrt()
         }
     } else {
-        for i in 0..q.len() {
-            acc += (q[i] as f32) * w[i];
-        }
         acc * scale
     }
 }

@@ -260,11 +260,35 @@ impl<'a> Widget for ThemePickerModal<'a> {
 
                 let active_marker = if is_active { "✔ " } else { "  " };
                 let cursor = if is_selected { "▸ " } else { "  " };
-                let name_display = format!("{cursor}{active_marker}{:<22}", th.config.name);
+                let name_display = format!("{cursor}{active_marker}{:<24}", th.config.name);
                 buf.set_string(inner.x + 1, y, &name_display, row_style);
 
+                // Compact color swatch showing this theme's signature Maki palette roles
+                let swatch_x = inner.x + 30;
+                let swatch_bg = if is_selected {
+                    self.theme.selection_bg
+                } else {
+                    self.theme.modal_bg
+                };
+                if inner.width > 36 {
+                    let swatches = [
+                        th.border_active,
+                        th.accent,
+                        th.article_meta_fg,
+                        th.success_fg,
+                    ];
+                    for (si, color) in swatches.iter().enumerate() {
+                        buf.set_string(
+                            swatch_x + si as u16,
+                            y,
+                            "●",
+                            Style::default().fg(*color).bg(swatch_bg),
+                        );
+                    }
+                }
+
                 // Show description on right if space allows
-                let left_w = 27;
+                let left_w = 36;
                 if (inner.width as usize) > left_w + 10 {
                     let desc_w = (inner.width as usize).saturating_sub(left_w + 2);
                     let desc_str = if th.config.description.chars().count() > desc_w {
@@ -296,7 +320,7 @@ impl<'a> Widget for ThemePickerModal<'a> {
         buf.set_string(
             inner.x + 2,
             bottom_y,
-            " [↑/↓/j/k] Browse    [Enter] Apply Theme    [Esc] Close ",
+            " [↑/↓/j/k] Live Preview    [Enter] Apply Theme    [Esc] Restore & Close ",
             Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
         );
     }
@@ -620,7 +644,7 @@ impl<'a> Widget for HelpModal<'a> {
             ]),
             ("Configuration & Themes", vec![
                 ("/", "Toggle interactive Configuration Menu popup"),
-                ("t or T", "Open interactive Theme Picker modal (27 themes)"),
+                ("t or T", "Open interactive Theme Picker modal (live preview)"),
                 ("a", "Add new RSS / Atom feed URL or Import OPML"),
                 ("e", "Export all subscriptions to OPML format"),
                 ("r / R", "Refresh selected feed / Refresh all feeds"),

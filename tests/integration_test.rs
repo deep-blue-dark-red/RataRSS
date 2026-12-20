@@ -901,6 +901,215 @@ wrap_article_text = true
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    #[test]
+    fn online_rls_cadence_full_ridge_every_10_ratings() {
+        use chrono::Duration;
+        use ratarss::embedding_db::Int8EmbeddingDb;
+        use ratarss::model::Feed;
+        use ratarss::ridge::{ArticleMeta, OnlineUpdateKind, RidgeConfig, RidgeModel};
+        use ratarss::scoring::{
+            online_update_and_score_with_cache, train_and_score_all, CachedOnlineModel,
+            OnlineRatingEvent,
+        };
+        use ratarss::storage::Database;
+
+        let dim = 32;
+        let db = Database::in_memory().unwrap();
+        let now = Utc::now();
+        let feed = Feed::new(
+            "tech-feed".to_string(),
+            "Tech Daily".to_string(),
+            "https://tech.example/rss".to_string(),
+            None,
+            Some("Tech".to_string()),
+        );
+        db.add_or_update_feed(&feed).unwrap();
+
+        let mut articles = Vec::new();
+        let mut emb_items: Vec<(String, Vec<f32>)> = Vec::new();
+        let mut metas = Vec::new();
+
+        for i in 0..24 {
+            let id = format!("online-{i}");
+            let is_good = i % 2 == 0;
+            let body = if is_good {
+                "rust systems kernels simd performance ".repeat(40)
+            } else {
+                "celebrity gossip rumor tabloid".to_string()
+            };
+            let char_count = body.len();
+            articles.push(Article {
+                id: id.clone(),
+                feed_id: "tech-feed".to_string(),
+                feed_title: "Tech Daily".to_string(),
+                title: format!("Article {i}"),
+                author: Some(if is_good { "Alice" } else { "Bob" }.to_string()),
+                summary: Some(body.clone()),
+                content: Some(body),
+                url: format!("https://tech.example/{i}"),
+                published: Some(now - Duration::minutes(i as i64)),
+                read: false,
+                starred: false,
+                created_at: now - Duration::minutes(i as i64),
+                rating: None,
+                score: None,
+                char_count,
+            });
+            metas.push(ArticleMeta {
+                id: id.clone(),
+                feed_id: "tech-feed".to_string(),
+                author: Some(if is_good { "Alice" } else { "Bob" }.to_string()),
+                char_count,
+            });
+
+            let mut v = vec![0.0f32; dim];
+            if is_good {
+                v[i % 8] = 1.0;
+                v[8] = 0.5;
+            } else {
+                v[16 + (i % 8)] = 1.0;
+                v[24] = 0.5;
+            }
+            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            emb_items.push((id, v));
+        }
+        db.insert_articles(&articles).unwrap();
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ratarss-rls-cadence-{}", uuid::Uuid::new_v4()));
+        let mut emb_db = Int8EmbeddingDb::open(&tmp_dir, dim, "test-rls-cadence").unwrap();
+        let refs: Vec<(&str, &[f32])> = emb_items
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        emb_db.put_batch(&refs).unwrap();
+
+        // Seed 4 initial ratings and run initial full Ridge fit (creates ridge.json + ridge.rls).
+        for i in 0..4 {
+            let r = if i % 2 == 0 { 9 } else { 1 };
+            db.set_article_rating(&format!("online-{i}"), Some(r))
+                .unwrap();
+        }
+        let ridge_path = tmp_dir.join("ridge.json");
+        let cfg = RidgeConfig {
+            mrl_dim: dim,
+            ..Default::default()
+        };
+        let init_sum = train_and_score_all(&db, &emb_db, &ridge_path, &cfg).unwrap();
+        assert_eq!(init_sum.trained_count, 4);
+        assert!(RidgeModel::rls_state_path(&ridge_path).is_file());
+
+        let mut cache: Option<CachedOnlineModel> = None;
+
+        // Ratings 1..=9 after full fit MUST use fast O(d²) RLS / Sherman–Morrison.
+        for step in 1..=9 {
+            let idx = 3 + step; // online-4 ..= online-12
+            let r = if idx % 2 == 0 { 9 } else { 1 };
+            db.set_article_rating(&metas[idx].id, Some(r)).unwrap();
+            let ev = OnlineRatingEvent {
+                meta: metas[idx].clone(),
+                rating: Some(r),
+            };
+            let sum = online_update_and_score_with_cache(
+                &db,
+                &emb_db,
+                &ridge_path,
+                &[ev],
+                &cfg,
+                Some(&mut cache),
+            )
+            .unwrap()
+            .expect("expected update summary");
+            assert_eq!(
+                sum.kind,
+                OnlineUpdateKind::RlsShermanMorrison,
+                "step {step} should use RLS"
+            );
+            assert_eq!(sum.rls_updates_since_full, step);
+            assert_eq!(sum.trained_count, 4 + step);
+        }
+
+        // 10th rating MUST trigger a full exact Ridge refit and reset counter to 0.
+        let idx10 = 13;
+        let r10 = if idx10 % 2 == 0 { 9 } else { 1 };
+        db.set_article_rating(&metas[idx10].id, Some(r10)).unwrap();
+        let sum10 = online_update_and_score_with_cache(
+            &db,
+            &emb_db,
+            &ridge_path,
+            &[OnlineRatingEvent {
+                meta: metas[idx10].clone(),
+                rating: Some(r10),
+            }],
+            &cfg,
+            Some(&mut cache),
+        )
+        .unwrap()
+        .expect("expected full ridge summary on 10th rating");
+        assert_eq!(sum10.kind, OnlineUpdateKind::FullRidge);
+        assert_eq!(sum10.rls_updates_since_full, 0);
+        assert_eq!(sum10.trained_count, 14);
+
+        // 11th rating (with cache cleared to also exercise disk reload of .rls) MUST use RLS again.
+        cache = None;
+        let idx11 = 14;
+        let r11 = if idx11 % 2 == 0 { 9 } else { 1 };
+        db.set_article_rating(&metas[idx11].id, Some(r11)).unwrap();
+        let sum11 = online_update_and_score_with_cache(
+            &db,
+            &emb_db,
+            &ridge_path,
+            &[OnlineRatingEvent {
+                meta: metas[idx11].clone(),
+                rating: Some(r11),
+            }],
+            &cfg,
+            Some(&mut cache),
+        )
+        .unwrap()
+        .expect("expected RLS summary on 11th rating");
+        assert_eq!(sum11.kind, OnlineUpdateKind::RlsShermanMorrison);
+        assert_eq!(sum11.rls_updates_since_full, 1);
+        assert_eq!(sum11.trained_count, 15);
+
+        // Re-rating the same value must be a no-op (does not advance the RLS step counter).
+        let noop = online_update_and_score_with_cache(
+            &db,
+            &emb_db,
+            &ridge_path,
+            &[OnlineRatingEvent {
+                meta: metas[idx11].clone(),
+                rating: Some(r11),
+            }],
+            &cfg,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert!(noop.is_none());
+
+        // Verify learned scores still cleanly rank unseen good > unseen bad.
+        let top = db.get_top_scored_unread(24).unwrap();
+        let good_score = top
+            .iter()
+            .find(|a| a.id == "online-22")
+            .and_then(|a| a.score)
+            .unwrap();
+        let bad_score = top
+            .iter()
+            .find(|a| a.id == "online-23")
+            .and_then(|a| a.score)
+            .unwrap();
+        assert!(
+            good_score > bad_score + 0.3,
+            "expected good ({good_score}) >> bad ({bad_score})"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
     #[tokio::test]
     async fn digit_keys_rate_in_article_list_and_focus_in_sidebar() {
         use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};

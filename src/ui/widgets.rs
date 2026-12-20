@@ -15,7 +15,7 @@ impl<'a> Badge<'a> {
             Self {
                 text,
                 bg_color: theme.accent,
-                fg_color: theme.selection_fg,
+                fg_color: theme.bg,
             }
         } else {
             Self {

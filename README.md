@@ -97,15 +97,30 @@ fixed-stride `int8` records (~1 KB per article, 4× smaller than `f32`) with
 zero-copy reads and >0.9995 cosine fidelity. Once the model is cached, newly
 synced articles are embedded and scored automatically after each refresh.
 
-**Online supervised ridge regression.** Every `1`–`9` rating immediately kicks
-off an asynchronous retrain and rescore in the background. The linear model
-combines the 1,024-d embedding with four compact metadata features — standardized
-`log1p` length and its square (capturing preference for short or long reads, or
-a sweet spot) plus leave-one-out Empirical Bayes feed and author priors. It
-solves exact closed-form Cholesky ridge regression — dual (`n × n`) with exact
-LOOCV while ratings `n < d`, switching to primal (`d × d`) with GCV once
-`n >= d` — selecting regularization `λ` automatically, then scores every article
-in parallel directly against the memory-mapped `int8` store.
+**Online supervised ridge regression (RLS + periodic full refit).** Every `1`–`9`
+rating (or `0` to clear) queues an asynchronous update and rescore in the
+background without dropping rapid keystrokes. The linear model combines the
+1,024-d embedding with four compact metadata features — standardized `log1p`
+length and its square (capturing preference for short or long reads, or a sweet
+spot) plus leave-one-out Empirical Bayes feed and author priors — and an
+unpenalized intercept.
+
+- **Fast path (9 of every 10 ratings):** Recursive Least Squares (RLS) /
+  Sherman–Morrison maintains the exact inverse regularized Gram matrix
+  `P_t = G_t(λ)^{-1}` in `O(d²)` per step rather than `O(d³)` inversion —
+  handling new ratings (rank-1 update), re-ratings, and cleared ratings (rank-1
+  downdate) in **~155 µs** at 1,024-d. The `f64` inverse Gram state is cached in
+  memory during a session and persisted in a compact binary `.rls` sidecar.
+- **Full exact Ridge (every 10th rating):** Runs exact closed-form Cholesky
+  ridge regression — dual (`n × n`) with exact LOOCV and Woodbury `P_t` while
+  `n < d`, switching to primal (`d × d`) with GCV once `n >= d` — to re-select
+  regularization `λ`, recalibrate length standardization and LOO Empirical Bayes
+  priors, and rebuild `P_t` fresh.
+- **Hand-tuned SIMD kernels:** Explicit multi-accumulator `aarch64` NEON and
+  runtime-dispatched `x86_64` AVX2+FMA / SSE2 kernels accelerate 4-row
+  register-blocked `P_t φ` matvecs, bit-for-bit symmetric FMA rank-1 updates,
+  Cholesky factorizations, and parallel `int8` article scoring directly against
+  the memory-mapped store.
 
 **Zero latency on the reading path.** Predicted scores are stored in an indexed
 SQLite column, so opening *For You* or toggling score sort (`S`) walks an index
@@ -157,19 +172,25 @@ list.
 
 ## Yours to shape
 
-**46 themes**: RataRSS Dark and Light, all four Catppuccins, Tokyo Night (plus
-Storm, Moon, Day), Gruvbox, Gruvbox Material, Nord, Dracula, Solarized, Rosé Pine
-(plus Dawn, Moon), Monokai Pro, One Dark, GitHub, Kanagawa, Everforest, Horizon,
-Nightfox, Ayu (Dark, Mirage, Light), Material Ocean, Zenburn, Iceberg, Oxocarbon,
+**68 built-in themes** (plus custom `.toml` themes from
+`~/.config/ratarss/themes/`): RataRSS Dark and Light, 46 Maki / Helix-compatible
+palettes — including the Kanagawa Maki and Rosé Pine Maki families, all four
+Catppuccins, Tokyo Night, Gruvbox, Nord, Dracula, Solarized, Rosé Pine, Monokai
+Pro, One Dark, GitHub, Kanagawa, Everforest, Nightfox, Carbonfox, Ayu (Dark,
+Mirage, Light), Material Darker, Fleet Dark, Night Owl, VS Code Dark+, Zenburn
+and Dark Daltonized — plus 20 extra RataRSS-native palettes (Tokyo Night
+Storm/Moon/Day, Gruvbox Material, Material Ocean, Horizon, Iceberg, Oxocarbon,
 Melange, Poimandres, Vesper, Flexoki, PaperColor, Cyberpunk Neon and Minimal
-Monochrome.
+Monochrome).
 
 Light themes always sort to the bottom of the picker — classified by measuring
-each palette's background, not by trusting its name.
+each palette's background, not by trusting its name. Browsing the theme picker
+(`T`) previews each palette live with inline color swatches, and `Esc` restores
+your previous theme.
 
 Press `/` for settings. Everything saves the moment you change it:
 
-- **Theme**, with a live searchable picker (`T`)
+- **Theme**, with a live-preview picker (`T`)
 - **Content padding**, 0–6 cells
 - **Article spacing**, in half-row steps
 - **Icons on or off** — every emoji in the interface disappears

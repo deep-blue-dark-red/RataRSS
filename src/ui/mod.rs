@@ -108,7 +108,7 @@ pub fn render_app(app: &App, frame: &mut Frame) {
             show_icons: app.config.show_icons,
             themes: &app.all_themes,
             selected_index: app.theme_picker_selected_idx,
-            current_theme_name: &app.theme.config.name,
+            current_theme_name: &app.config.theme,
             theme,
         };
         frame.render_widget(modal, area);

@@ -7,8 +7,11 @@ use crate::model::{
     SmartFeedKind,
 };
 use crate::opml::{export_opml, parse_opml_file};
-use crate::ridge::{normalize_rating, RidgeConfig, RidgeModel};
-use crate::scoring::{run_full_pipeline, train_and_score_all, PipelineRunSummary};
+use crate::ridge::{normalize_rating, ArticleMeta, RidgeConfig, RidgeModel};
+use crate::scoring::{
+    online_update_and_score_with_cache, run_full_pipeline, CachedOnlineModel, OnlineRatingEvent,
+    PipelineRunSummary,
+};
 use crate::storage::{Database, UnreadCounts};
 use crate::theme::Theme;
 use crate::ui::modals::{ConfigSubView, ModalHelper};
@@ -18,7 +21,9 @@ use crate::fuzzy;
 use crate::reader::{render_article_to_text, FormattedArticle};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::runtime::Handle;
 
@@ -183,6 +188,7 @@ pub struct App {
 
     pub show_theme_modal: bool,
     pub theme_picker_selected_idx: usize,
+    theme_picker_original: Option<Theme>,
 
     pub show_help_modal: bool,
     pub show_delete_modal: bool,
@@ -193,6 +199,8 @@ pub struct App {
     pub embedding_status: Option<String>,
     pub emb_db_dir: std::path::PathBuf,
     pub ridge_model_path: std::path::PathBuf,
+    pending_rating_updates: VecDeque<OnlineRatingEvent>,
+    online_model_cache: Arc<Mutex<Option<CachedOnlineModel>>>,
     pub pending_fetches: usize,
     pub sync_start_time: Option<Instant>,
     pub tick_count: usize,
@@ -307,6 +315,7 @@ impl App {
 
             show_theme_modal: false,
             theme_picker_selected_idx: 0,
+            theme_picker_original: None,
 
             show_help_modal: false,
             show_delete_modal: false,
@@ -316,6 +325,8 @@ impl App {
             embedding_status: None,
             emb_db_dir,
             ridge_model_path,
+            pending_rating_updates: VecDeque::new(),
+            online_model_cache: Arc::new(Mutex::new(None)),
             pending_fetches: 0,
             sync_start_time: None,
             tick_count: 0,
@@ -721,6 +732,9 @@ impl App {
                 } => {
                     self.is_embedding = false;
                     self.embedding_status = None;
+                    if let Ok(mut guard) = self.online_model_cache.lock() {
+                        *guard = None;
+                    }
                     if let Some(sum) = summary {
                         if !quiet || sum.embed.newly_embedded > 0 || sum.train.is_some() {
                             let msg = match sum.train {
@@ -745,6 +759,9 @@ impl App {
                         }
                         had_updates = true;
                     }
+                    if !self.pending_rating_updates.is_empty() {
+                        self.trigger_background_retrain();
+                    }
                 }
                 AppEvent::RetrainFinished { scored, error } => {
                     self.is_embedding = false;
@@ -753,6 +770,9 @@ impl App {
                         self.set_toast(format!("Retrain notice: {err}"));
                     } else if scored > 0 {
                         had_updates = true;
+                    }
+                    if !self.pending_rating_updates.is_empty() {
+                        self.trigger_background_retrain();
                     }
                 }
             }
@@ -832,18 +852,43 @@ impl App {
             return;
         }
 
-        // 3. Theme Picker Modal Handler
+        // 3. Theme Picker Modal Handler (live preview; Esc restores original)
         if self.show_theme_modal {
             match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => self.show_theme_modal = false,
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.cancel_theme_picker();
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     if self.theme_picker_selected_idx > 0 {
                         self.theme_picker_selected_idx -= 1;
+                        self.preview_selected_theme();
                     }
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     if self.theme_picker_selected_idx + 1 < self.all_themes.len() {
                         self.theme_picker_selected_idx += 1;
+                        self.preview_selected_theme();
+                    }
+                }
+                KeyCode::PageUp => {
+                    self.theme_picker_selected_idx = self.theme_picker_selected_idx.saturating_sub(10);
+                    self.preview_selected_theme();
+                }
+                KeyCode::PageDown => {
+                    if !self.all_themes.is_empty() {
+                        self.theme_picker_selected_idx =
+                            (self.theme_picker_selected_idx + 10).min(self.all_themes.len() - 1);
+                        self.preview_selected_theme();
+                    }
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    self.theme_picker_selected_idx = 0;
+                    self.preview_selected_theme();
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    if !self.all_themes.is_empty() {
+                        self.theme_picker_selected_idx = self.all_themes.len() - 1;
+                        self.preview_selected_theme();
                     }
                 }
                 KeyCode::Enter => {
@@ -853,6 +898,7 @@ impl App {
                         let _ = self.config.save();
                         self.set_toast(format!("Applied theme: {}", th.config.name));
                     }
+                    self.theme_picker_original = None;
                     self.show_theme_modal = false;
                 }
                 _ => {}
@@ -1038,12 +1084,7 @@ impl App {
         }
 
         if kb.matches(&key, &kb.theme_picker) {
-            self.show_theme_modal = true;
-            self.theme_picker_selected_idx = self
-                .all_themes
-                .iter()
-                .position(|t| t.config.name.eq_ignore_ascii_case(&self.theme.config.name))
-                .unwrap_or(0);
+            self.open_theme_picker();
             return;
         }
 
@@ -1426,12 +1467,7 @@ impl App {
         match self.config_menu_selected_idx {
             0 => {
                 self.show_config_modal = false;
-                self.show_theme_modal = true;
-                self.theme_picker_selected_idx = self
-                    .all_themes
-                    .iter()
-                    .position(|t| t.config.name.eq_ignore_ascii_case(&self.theme.config.name))
-                    .unwrap_or(0);
+                self.open_theme_picker();
             }
             1 => {
                 self.config.auto_refresh_on_startup = !self.config.auto_refresh_on_startup;
@@ -1505,6 +1541,29 @@ impl App {
         }
     }
 
+    fn open_theme_picker(&mut self) {
+        self.theme_picker_original = Some(self.theme.clone());
+        self.show_theme_modal = true;
+        self.theme_picker_selected_idx = self
+            .all_themes
+            .iter()
+            .position(|t| t.config.name.eq_ignore_ascii_case(&self.theme.config.name))
+            .unwrap_or(0);
+    }
+
+    fn preview_selected_theme(&mut self) {
+        if let Some(th) = self.all_themes.get(self.theme_picker_selected_idx) {
+            self.theme = th.clone();
+        }
+    }
+
+    fn cancel_theme_picker(&mut self) {
+        if let Some(orig) = self.theme_picker_original.take() {
+            self.theme = orig;
+        }
+        self.show_theme_modal = false;
+    }
+
     fn cycle_theme(&mut self, forward: bool) {
         if self.all_themes.is_empty() {
             return;
@@ -1551,9 +1610,11 @@ impl App {
             if down {
                 if self.theme_picker_selected_idx + 1 < self.all_themes.len() {
                     self.theme_picker_selected_idx += 1;
+                    self.preview_selected_theme();
                 }
             } else if self.theme_picker_selected_idx > 0 {
                 self.theme_picker_selected_idx -= 1;
+                self.preview_selected_theme();
             }
             return;
         }
@@ -1640,11 +1701,12 @@ impl App {
                         self.config.theme = th.config.name.clone();
                         let _ = self.config.save();
                         self.set_toast(format!("Applied theme: {}", th.config.name));
+                        self.theme_picker_original = None;
                         self.show_theme_modal = false;
                     }
                 }
             } else {
-                self.show_theme_modal = false;
+                self.cancel_theme_picker();
             }
             return;
         }
@@ -2308,8 +2370,13 @@ impl App {
         };
 
         article.rating = rating;
-        let id = article.id.clone();
-        let _ = self.db.set_article_rating(&id, rating);
+        let meta = ArticleMeta {
+            id: article.id.clone(),
+            feed_id: article.feed_id.clone(),
+            author: article.author.clone(),
+            char_count: article.char_count,
+        };
+        let _ = self.db.set_article_rating(&meta.id, rating);
 
         match rating {
             Some(r) => {
@@ -2321,7 +2388,9 @@ impl App {
             }
         }
 
-        // Retrain ridge model in the background if embeddings already exist.
+        // Queue online RLS / Sherman–Morrison update (full exact Ridge every 10 ratings).
+        self.pending_rating_updates
+            .push_back(OnlineRatingEvent { meta, rating });
         self.trigger_background_retrain();
     }
 
@@ -2388,13 +2457,16 @@ impl App {
     }
 
     fn trigger_background_retrain(&mut self) {
-        if self.is_embedding {
+        if self.is_embedding || self.pending_rating_updates.is_empty() {
             return;
         }
         let emb_db_dir = self.emb_db_dir.clone();
         if !emb_db_dir.join("embeddings.vec").is_file() {
+            self.pending_rating_updates.clear();
             return;
         }
+
+        let events: Vec<OnlineRatingEvent> = self.pending_rating_updates.drain(..).collect();
 
         self.is_embedding = true;
         self.embedding_status = Some("Updating ridge scores...".to_string());
@@ -2402,14 +2474,25 @@ impl App {
         let db = self.db.clone();
         let tx = self.event_sender.clone();
         let ridge_path = self.ridge_model_path.clone();
+        let cache = self.online_model_cache.clone();
 
         self.tokio_handle.spawn_blocking(move || {
             let res = Int8EmbeddingDb::open(&emb_db_dir, FULL_DIM, MODEL_TAG).and_then(|emb_db| {
                 if emb_db.is_empty() {
                     return Ok(0);
                 }
-                train_and_score_all(&db, &emb_db, &ridge_path, &RidgeConfig::default())
-                    .map(|s| s.scored_count)
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                online_update_and_score_with_cache(
+                    &db,
+                    &emb_db,
+                    &ridge_path,
+                    &events,
+                    &RidgeConfig::default(),
+                    Some(&mut *guard),
+                )
+                .map(|opt| opt.map(|s| s.scored_count).unwrap_or(0))
             });
 
             match res {

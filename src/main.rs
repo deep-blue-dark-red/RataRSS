@@ -10,6 +10,7 @@ mod reader;
 mod ridge;
 mod sample_data;
 mod scoring;
+mod simd;
 mod storage;
 mod theme;
 mod ui;
@@ -152,6 +153,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let db = storage::Database::new()?;
         let rating = if val == 0 { None } else { Some(val) };
         db.set_article_rating(article_id, rating)?;
+        // Invalidate any persisted RLS inverse Gram state so the next online rating syncs cleanly.
+        let rls_path = ridge::RidgeModel::rls_state_path(&ridge::RidgeModel::default_path());
+        let _ = std::fs::remove_file(&rls_path);
         match rating {
             Some(r) => println!(
                 "Rated '{}' as {}/9 (normalized {:.3}).",
@@ -198,10 +202,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         if let Ok(model) = ridge::RidgeModel::load(&ridge::RidgeModel::default_path()) {
             println!(
-                "  Ridge Model:      dim={}, lambda={:.3}, labeled={}, cv_mse={:?}, sources={}, authors={}",
+                "  Ridge Model:      dim={}, lambda={:.3}, labeled={}, rls_steps={}/{}, cv_mse={:?}, sources={}, authors={}",
                 model.emb_dim,
                 model.lambda,
                 model.trained_count,
+                model.rls_updates_since_full,
+                ridge::DEFAULT_FULL_RETRAIN_INTERVAL,
                 model.cv_mse,
                 model.source_priors.len(),
                 model.author_priors.len()
@@ -399,7 +405,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(theme_name) = cli.theme {
         app.theme = theme::Theme::by_name(&theme_name);
-        app.config.theme = theme_name;
+        app.config.theme = app.theme.config.name.clone();
     }
 
     // Main event loop (performance optimized to minimize CPU cycles)

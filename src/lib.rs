@@ -10,6 +10,7 @@ pub mod reader;
 pub mod ridge;
 pub mod sample_data;
 pub mod scoring;
+pub mod simd;
 pub mod storage;
 pub mod theme;
 pub mod ui;
