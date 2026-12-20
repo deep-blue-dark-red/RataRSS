@@ -70,21 +70,67 @@ the interface.
 
 ---
 
+## It Learns
+
+RataRSS includes local **embedding + online supervised ranking** that learns your
+taste as you read — in pure Rust, with no GPU, no Python, no cloud API, and
+almost no added latency.
+
+Press `1`–`9` on any article in the list or reader (`9` best, `1` worst; `0`
+clears) to label it. Press `S` to toggle any view between *Newest* and *Score*
+order, or open **For You** in the sidebar to read unread articles ranked best
+first.
+
+**Static embeddings, ~100,000 docs/sec.** RataRSS embeds articles with
+[`erikkaum/lattice-retrieval`](https://huggingface.co/erikkaum/lattice-retrieval)
+(1,024-d static Matryoshka embeddings) — an integer lookup-and-pool table rather
+than a transformer forward pass. On first run (`E` or `--embed`), it downloads
+once and compacts the 125 MB weights into a **30 MB** memory-mapped `int8` file,
+deleting the raw download. Measured on a laptop CPU via `--bench-embed 10000`,
+embedding **10,000 articles takes ~100 ms** (~10 µs/article), plus **~32 ms** to
+quantize and write them (~0.66 s for 50,000 articles). Titles (0.65) and bodies
+(0.35, capped at 4,000 characters) are pooled and L2-normalized separately so a
+long body never drowns out a headline.
+
+**Memory-mapped `int8` vector store.** Document vectors live on disk in
+fixed-stride `int8` records (~1 KB per article, 4× smaller than `f32`) with
+zero-copy reads and >0.9995 cosine fidelity. Once the model is cached, newly
+synced articles are embedded and scored automatically after each refresh.
+
+**Online supervised ridge regression.** Every `1`–`9` rating immediately kicks
+off an asynchronous retrain and rescore in the background. The linear model
+combines the 1,024-d embedding with four compact metadata features — standardized
+`log1p` length and its square (capturing preference for short or long reads, or
+a sweet spot) plus leave-one-out Empirical Bayes feed and author priors. It
+solves exact closed-form Cholesky ridge regression — dual (`n × n`) with exact
+LOOCV while ratings `n < d`, switching to primal (`d × d`) with GCV once
+`n >= d` — selecting regularization `λ` automatically, then scores every article
+in parallel directly against the memory-mapped `int8` store.
+
+**Zero latency on the reading path.** Predicted scores are stored in an indexed
+SQLite column, so opening *For You* or toggling score sort (`S`) walks an index
+just like *Today* or *All Unread*. Embedding and retraining always run off the
+UI thread, leaving scrolling and article opens untouched.
+
+---
+
 ## Three panes
 
-**Sidebar** — Smart views (*Today*, *All Unread*, *Starred*, *All Articles*) above
-your folders and feeds, each with an unread badge. Folders collapse.
+**Sidebar** — Smart views (*Today*, *For You*, *All Unread*, *Starred*, *All
+Articles*) above your folders and feeds, each with an unread badge. Folders
+collapse.
 
-**Article list** — Multi-line cards: unread dot, star, title, snippet, source, and
-a relative timestamp.
+**Article list** — Multi-line cards: unread dot, star, title, snippet, source,
+optional rating/score, and a relative timestamp.
 
 **Reader** — Real typography: headings, blockquotes, code blocks, lists and links.
 Links are drawn underlined and **open in your browser when you click them**.
 
 Move between panes with `Tab`, arrow keys, `h`/`l`, or by clicking. Jump straight
-to one with `1`, `2`, `3`. Scroll with `j`/`k`, arrows, `PageUp`/`PageDown`,
-`Space`, or the mouse wheel — the wheel scrolls whichever pane is under the
-pointer.
+to one with `1`, `2`, `3` from the sidebar (or `Alt+1`, `Alt+2`, `Alt+3` from the
+list and reader, where `1`–`9` rate articles). Scroll with `j`/`k`, arrows,
+`PageUp`/`PageDown`, `Space`, or the mouse wheel — the wheel scrolls whichever
+pane is under the pointer.
 
 Press `f` for **Zen mode** and the focused pane fills the screen.
 
@@ -150,7 +196,7 @@ cargo build --release
 ./target/release/ratarss
 ```
 
-The binary is 8 MB and depends on nothing but your terminal. SQLite is compiled
+The binary is ~10 MB and depends on nothing but your terminal. SQLite is compiled
 in.
 
 ### Bring your feeds
@@ -165,6 +211,17 @@ ratarss --theme "Rosé Pine"
 Or do it in the app: `a` to add a feed or import OPML, `e` to export. Point `--add`
 at a website rather than a feed and RataRSS will discover the feed for you.
 
+### Embed and rank from the CLI
+
+```bash
+ratarss --embed                         # download/compact model and embed new articles
+ratarss --train                         # fit ridge model on 1–9 ratings and rescore all
+ratarss --rate <ARTICLE_ID> 8           # rate an article 1–9 (0 clears)
+ratarss --score-top 20                  # print top 20 unread articles by predicted score
+ratarss --embed-stats                   # inspect vector DB and ridge model stats
+ratarss --bench-embed 10000             # benchmark embedding throughput on your CPU
+```
+
 ---
 
 ## Keys
@@ -172,13 +229,16 @@ at a website rather than a feed and RataRSS will discover the feed for you.
 | | |
 |---|---|
 | `Tab` / `Shift+Tab` | Cycle panes |
-| `1` `2` `3` | Sidebar / articles / reader |
+| `1` `2` `3` (`Alt+1` `2` `3`) | Sidebar / articles / reader |
 | `j` `k` · arrows · wheel | Move and scroll |
 | `g` / `G` | Top / bottom |
 | `Cmd+[` / `Cmd+]` (`[` / `]`) | Back / forward history |
 | `Shift+[` / `Shift+]` | Resize article panel |
 | `Enter` | Open selection |
 | `Ctrl+A` / `Ctrl+F` | Fuzzy find articles / feeds |
+| `1`–`9` / `0` | Rate article / clear rating (retrains online) |
+| `S` | Toggle sort: Newest / Score |
+| `E` | Embed new articles & retrain scorer |
 | `m` / `M` | Mark read / mark all read |
 | `s` | Star |
 | `o` | Open in browser |
