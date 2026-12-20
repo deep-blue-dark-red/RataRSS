@@ -1,6 +1,8 @@
 # 📰 RataRSS
 
-A modern, beautiful, extremely fast RSS reader for your terminal.
+A modern, beautiful, extremely fast RSS reader for your terminal. 
+
+More unusually it has a modern, beautiful, extremely fast statistical learning pipeline (pure rust, SIMD, online) for semantic search, supervised scoring (for article ranking) and grouping (section ##It Learns).
 
 Built with [Ratatui](https://ratatui.rs) in Rust.
 
