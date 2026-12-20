@@ -78,6 +78,9 @@ mod tests {
             read: false,
             starred: true,
             created_at: Utc::now(),
+            rating: Some(8),
+            score: Some(0.84),
+            char_count: 120,
         };
 
         let formatted = render_article_to_text(&article, None, &theme, 80);
@@ -339,7 +342,9 @@ mod tests {
 #[cfg(test)]
 mod render_tests {
     use chrono::Utc;
-    use ratarss::model::{ActivePane, Article, ArticleSlice, SidebarItem, SmartFeedKind};
+    use ratarss::model::{
+        ActivePane, Article, ArticleSlice, ArticleSortOrder, SidebarItem, SmartFeedKind,
+    };
     use ratarss::theme::Theme;
     use ratarss::ui::article_list::ArticleListView;
     use ratarss::ui::sidebar::SidebarView;
@@ -361,6 +366,9 @@ mod render_tests {
             read: n % 2 == 0,
             starred: n % 3 == 0,
             created_at: Utc::now(),
+            rating: if n % 5 == 0 { Some(9) } else { None },
+            score: Some(((n % 10) as f32) / 10.0),
+            char_count: 500 + n * 100,
         }
     }
 
@@ -421,6 +429,7 @@ mod render_tests {
                         show_icons,
                         padding,
                         spacing: padding % 4,
+                        sort_order: ArticleSortOrder::Newest,
                     }
                     .render(area, &mut buf);
                 }
@@ -539,6 +548,7 @@ mod render_tests {
                     show_icons: true,
                     padding: 1,
                     spacing,
+                    sort_order: ArticleSortOrder::Score,
                 }
                 .render(area, &mut buf);
 
@@ -742,5 +752,401 @@ wrap_article_text = true
         assert_eq!(slice.get(0).unwrap().id, "a1");
         assert_eq!(slice.get(1).unwrap().id, "a4");
         assert!(slice.get(2).is_none());
+    }
+
+    #[test]
+    fn end_to_end_embed_train_and_score_pipeline() {
+        use chrono::Duration;
+        use ratarss::embedder::LatticeEmbedder;
+        use ratarss::embedding_db::Int8EmbeddingDb;
+        use ratarss::model::{CurrentFilter, Feed};
+        use ratarss::ridge::RidgeConfig;
+        use ratarss::scoring::{embed_missing_articles, train_and_score_all};
+        use ratarss::storage::Database;
+        use tokenizers::Tokenizer;
+
+        let dim = 32;
+        let vocab_words = [
+            "[UNK]", "rust", "compiler", "kernel", "memory", "simd", "celebrity", "gossip",
+            "fashion", "rumor", "markets", "yields",
+        ];
+        let vocab_entries: Vec<String> = vocab_words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("\"{w}\": {i}"))
+            .collect();
+        let tk_json = format!(
+            r#"{{"version":"1.0","model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"[UNK]"}},"pre_tokenizer":{{"type":"Whitespace"}}}}"#,
+            vocab_entries.join(",")
+        );
+        let tk = Tokenizer::from_bytes(tk_json.as_bytes()).unwrap();
+
+        let mut weights = vec![0.0f32; vocab_words.len() * dim];
+        // Systems tokens in dims 0..8, gossip in 8..16, finance in 16..24.
+        for tok in 1..=5 {
+            weights[tok * dim + (tok - 1)] = 1.0;
+            weights[tok * dim + 5] = 0.5;
+        }
+        for tok in 6..=9 {
+            weights[tok * dim + 8 + (tok - 6)] = 1.0;
+            weights[tok * dim + 12] = 0.5;
+        }
+        for tok in 10..=11 {
+            weights[tok * dim + 16 + (tok - 10)] = 1.0;
+        }
+
+        let embedder =
+            LatticeEmbedder::from_fp32_weights(tk, &weights, vocab_words.len(), dim).unwrap();
+
+        let db = Database::in_memory().unwrap();
+        let now = Utc::now();
+        let feeds = [
+            Feed::new(
+                "sys-feed".to_string(),
+                "Systems Weekly".to_string(),
+                "https://sys.example/rss".to_string(),
+                None,
+                Some("Tech".to_string()),
+            ),
+            Feed::new(
+                "tabloid-feed".to_string(),
+                "Daily Gossip".to_string(),
+                "https://gossip.example/rss".to_string(),
+                None,
+                Some("Misc".to_string()),
+            ),
+        ];
+        for f in &feeds {
+            db.add_or_update_feed(f).unwrap();
+        }
+
+        let long_body = "rust compiler kernel memory simd ".repeat(80);
+        let short_body = "celebrity gossip rumor fashion";
+        let mut articles = Vec::new();
+        for i in 0..8 {
+            articles.push(Article {
+                id: format!("sys-{i}"),
+                feed_id: "sys-feed".to_string(),
+                feed_title: "Systems Weekly".to_string(),
+                title: "rust compiler simd".to_string(),
+                author: Some("Alice".to_string()),
+                summary: Some(long_body.clone()),
+                content: Some(long_body.clone()),
+                url: format!("https://sys.example/{i}"),
+                published: Some(now - Duration::minutes(i as i64)),
+                read: i < 6,
+                starred: false,
+                created_at: now - Duration::minutes(i as i64),
+                rating: None,
+                score: None,
+                char_count: 0,
+            });
+            articles.push(Article {
+                id: format!("gos-{i}"),
+                feed_id: "tabloid-feed".to_string(),
+                feed_title: "Daily Gossip".to_string(),
+                title: "celebrity gossip fashion".to_string(),
+                author: Some("Bob".to_string()),
+                summary: Some(short_body.to_string()),
+                content: Some(short_body.to_string()),
+                url: format!("https://gossip.example/{i}"),
+                published: Some(now - Duration::minutes(i as i64)),
+                read: i < 6,
+                starred: false,
+                created_at: now - Duration::minutes(i as i64),
+                rating: None,
+                score: None,
+                char_count: 0,
+            });
+        }
+        db.insert_articles(&articles).unwrap();
+
+        // Rate 0..4 explicitly (9 for systems, 1 for gossip); leave 4..6 read-but-unlabeled (excluded from training); leave 6..8 unread.
+        for i in 0..4 {
+            db.set_article_rating(&format!("sys-{i}"), Some(9)).unwrap();
+            db.set_article_rating(&format!("gos-{i}"), Some(1)).unwrap();
+        }
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ratarss-e2e-{}", uuid::Uuid::new_v4()));
+        let mut emb_db = Int8EmbeddingDb::open(&tmp_dir, dim, "test-e2e").unwrap();
+
+        let emb_sum = embed_missing_articles(&db, &embedder, &mut emb_db, |_, _| {}).unwrap();
+        assert!(emb_sum.newly_embedded >= 16);
+
+        let ridge_path = tmp_dir.join("ridge.json");
+        let cfg = RidgeConfig {
+            mrl_dim: dim,
+            ..Default::default()
+        };
+        let train_sum = train_and_score_all(&db, &emb_db, &ridge_path, &cfg).unwrap();
+        // Only the 8 explicitly rated articles are trained on; read-but-unlabeled rows are ignored.
+        assert_eq!(train_sum.trained_count, 8);
+        assert!(train_sum.scored_count >= 16);
+
+        // Recommended ("For You") view must rank unread systems articles above unread gossip articles.
+        let rec = db
+            .get_articles_by_filter(&CurrentFilter::Smart(SmartFeedKind::Recommended))
+            .unwrap();
+        let sys_unread = rec.iter().find(|a| a.id == "sys-7").unwrap();
+        let gos_unread = rec.iter().find(|a| a.id == "gos-7").unwrap();
+        assert!(
+            sys_unread.score.unwrap() > gos_unread.score.unwrap() + 0.3,
+            "expected systems score ({:?}) >> gossip score ({:?})",
+            sys_unread.score,
+            gos_unread.score
+        );
+        assert!(sys_unread.char_count > gos_unread.char_count);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn digit_keys_rate_in_article_list_and_focus_in_sidebar() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+        use ratarss::model::ActivePane;
+        use ratarss::storage::Database;
+
+        let rt = tokio::runtime::Handle::current();
+        let db = Database::in_memory().expect("in memory db failed");
+        let mut app = ratarss::App::with_db(rt, db).expect("app with_db failed");
+
+        let press = |c: char| KeyEvent {
+            code: KeyCode::Char(c),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+
+        // In Sidebar, '2' focuses ArticleList.
+        app.active_pane = ActivePane::Sidebar;
+        app.handle_key_event(press('2'));
+        assert_eq!(app.active_pane, ActivePane::ArticleList);
+
+        // In ArticleList, '8' rates the selected article 8/9 instead of changing panes.
+        if !app.articles.is_empty() {
+            app.handle_key_event(press('8'));
+            assert_eq!(app.active_pane, ActivePane::ArticleList);
+            assert_eq!(app.selected_article().and_then(|a| a.rating), Some(8));
+
+            // '0' clears the rating.
+            app.handle_key_event(press('0'));
+            assert_eq!(app.selected_article().and_then(|a| a.rating), None);
+        }
+    }
+
+    #[test]
+    fn key_matching_distinguishes_cmd_plain_and_shift_brackets() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+        use ratarss::config::{key_matches, AppConfig, KeyBindingsConfig};
+
+        let ev = |c: char, mods: KeyModifiers| KeyEvent {
+            code: KeyCode::Char(c),
+            modifiers: mods,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+
+        let kb = KeyBindingsConfig::default();
+
+        // Cmd+[ / Cmd+] and plain [ / ] trigger history navigation.
+        assert!(key_matches(&ev('[', KeyModifiers::SUPER), &kb.history_back));
+        assert!(key_matches(&ev('[', KeyModifiers::META), &kb.history_back));
+        assert!(key_matches(&ev('[', KeyModifiers::NONE), &kb.history_back));
+        assert!(key_matches(&ev(']', KeyModifiers::SUPER), &kb.history_forward));
+        assert!(key_matches(&ev(']', KeyModifiers::NONE), &kb.history_forward));
+
+        // Shift+[ / Shift+] (whether reported as '{'/'}' or SHIFT+'['/']') resize the panel,
+        // and never trigger history navigation.
+        for e in [
+            ev('{', KeyModifiers::NONE),
+            ev('{', KeyModifiers::SHIFT),
+            ev('[', KeyModifiers::SHIFT),
+        ] {
+            assert!(key_matches(&e, &kb.resize_article_dec), "expected resize dec for {e:?}");
+            assert!(!key_matches(&e, &kb.history_back), "unexpected history back for {e:?}");
+        }
+        for e in [
+            ev('}', KeyModifiers::NONE),
+            ev('}', KeyModifiers::SHIFT),
+            ev(']', KeyModifiers::SHIFT),
+        ] {
+            assert!(key_matches(&e, &kb.resize_article_inc), "expected resize inc for {e:?}");
+            assert!(!key_matches(&e, &kb.history_forward), "unexpected history forward for {e:?}");
+        }
+
+        // Cmd+[ / Cmd+] must never trigger resize or plain char bindings.
+        assert!(!key_matches(&ev('[', KeyModifiers::SUPER), &kb.resize_article_dec));
+        assert!(!key_matches(&ev(']', KeyModifiers::SUPER), &kb.resize_article_inc));
+        assert!(!key_matches(&ev('q', KeyModifiers::SUPER), &kb.quit));
+
+        // Migration moves untouched '[' / ']' resize defaults onto shift+[ / shift+],
+        // leaving custom bindings untouched.
+        let mut old: AppConfig = toml::from_str(
+            "[keybindings]\nresize_article_dec = \"[\"\nresize_article_inc = \"]\"\n",
+        )
+        .unwrap();
+        old.keybindings.migrate();
+        assert_eq!(old.keybindings.resize_article_dec, "shift+[");
+        assert_eq!(old.keybindings.resize_article_inc, "shift+]");
+        assert_eq!(old.keybindings.history_back, "cmd+[, [");
+        assert_eq!(old.keybindings.history_forward, "cmd+], ]");
+
+        let mut custom: AppConfig = toml::from_str(
+            "[keybindings]\nresize_article_dec = \"(\"\nresize_article_inc = \")\"\n",
+        )
+        .unwrap();
+        custom.keybindings.migrate();
+        assert_eq!(custom.keybindings.resize_article_dec, "(");
+        assert_eq!(custom.keybindings.resize_article_inc, ")");
+    }
+
+    #[tokio::test]
+    async fn back_forward_history_and_shift_bracket_panel_resize() {
+        use chrono::Utc;
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+        use ratarss::model::{ActivePane, Article, CurrentFilter, Feed, SidebarItem};
+        use ratarss::storage::Database;
+
+        let ev = |c: char, mods: KeyModifiers| KeyEvent {
+            code: KeyCode::Char(c),
+            modifiers: mods,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+
+        let db = Database::in_memory().expect("in memory db failed");
+        let f1 = Feed::new(
+            "feed-1".into(),
+            "Alpha Feed".into(),
+            "https://alpha.example/rss".into(),
+            None,
+            None,
+        );
+        let f2 = Feed::new(
+            "feed-2".into(),
+            "Beta Feed".into(),
+            "https://beta.example/rss".into(),
+            None,
+            None,
+        );
+        db.add_or_update_feed(&f1).unwrap();
+        db.add_or_update_feed(&f2).unwrap();
+
+        let now = Utc::now();
+        let make_art = |id: &str, feed: &Feed, mins_ago: i64| Article {
+            id: id.into(),
+            feed_id: feed.id.clone(),
+            feed_title: feed.title.clone(),
+            title: format!("Title {id}"),
+            author: None,
+            summary: Some(format!("Summary {id}")),
+            content: Some(format!("<p>Body {id}</p>")),
+            url: format!("https://example.com/{id}"),
+            published: Some(now - chrono::Duration::minutes(mins_ago)),
+            read: false,
+            starred: false,
+            created_at: now - chrono::Duration::minutes(mins_ago),
+            rating: None,
+            score: None,
+            char_count: 100,
+        };
+        db.insert_articles(&[
+            make_art("a1", &f1, 1),
+            make_art("a2", &f1, 2),
+            make_art("b1", &f2, 3),
+            make_art("b2", &f2, 4),
+        ])
+        .unwrap();
+
+        let rt = tokio::runtime::Handle::current();
+        let mut app = ratarss::App::with_db(rt, db).expect("app with_db failed");
+        app.config.mark_read_on_open = false;
+        app.config.keybindings = ratarss::config::KeyBindingsConfig::default();
+
+        // Start in Today on newest article ("a1"), then move to feed-1 via sidebar,
+        // pick a2, scroll reader, then switch to feed-2 and pick b2.
+        let feed1_pos = app
+            .sidebar_items
+            .iter()
+            .position(|it| matches!(it, SidebarItem::Feed { feed_id, .. } if feed_id == "feed-1"))
+            .expect("feed-1 in sidebar");
+        app.active_pane = ActivePane::Sidebar;
+        while app.sidebar_selected_idx < feed1_pos {
+            app.handle_key_event(ev('j', KeyModifiers::NONE));
+        }
+        assert_eq!(app.current_filter, CurrentFilter::Feed("feed-1".into()));
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("a1"));
+
+        // Move to a2 in ArticleList and scroll reader to offset 14.
+        app.active_pane = ActivePane::ArticleList;
+        app.handle_key_event(ev('j', KeyModifiers::NONE));
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("a2"));
+        app.reader_scroll_offset = 14;
+
+        // Jump to feed-2 via sidebar.
+        let feed2_pos = app
+            .sidebar_items
+            .iter()
+            .position(|it| matches!(it, SidebarItem::Feed { feed_id, .. } if feed_id == "feed-2"))
+            .expect("feed-2 in sidebar");
+        app.active_pane = ActivePane::Sidebar;
+        while app.sidebar_selected_idx < feed2_pos {
+            app.handle_key_event(ev('j', KeyModifiers::NONE));
+        }
+        assert_eq!(app.current_filter, CurrentFilter::Feed("feed-2".into()));
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("b1"));
+
+        // Step down to b2 and scroll reader to offset 6.
+        app.active_pane = ActivePane::ArticleList;
+        app.handle_key_event(ev('j', KeyModifiers::NONE));
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("b2"));
+        app.reader_scroll_offset = 6;
+
+        // Cmd+[ steps back: b2 -> b1 -> (feed-1, a2 with scroll 14) -> (feed-1, a1).
+        app.handle_key_event(ev('[', KeyModifiers::SUPER));
+        assert_eq!(app.current_filter, CurrentFilter::Feed("feed-2".into()));
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("b1"));
+        assert!(app.can_navigate_forward());
+
+        app.handle_key_event(ev('[', KeyModifiers::SUPER));
+        assert_eq!(app.current_filter, CurrentFilter::Feed("feed-1".into()));
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("a2"));
+        assert_eq!(app.reader_scroll_offset, 14);
+        assert_eq!(app.sidebar_selected_idx, feed1_pos);
+
+        // Cmd+] steps forward back to (feed-2, b1) then (feed-2, b2 with scroll 6).
+        app.handle_key_event(ev(']', KeyModifiers::SUPER));
+        assert_eq!(app.current_filter, CurrentFilter::Feed("feed-2".into()));
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("b1"));
+
+        app.handle_key_event(ev(']', KeyModifiers::SUPER));
+        assert_eq!(app.current_filter, CurrentFilter::Feed("feed-2".into()));
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("b2"));
+        assert_eq!(app.reader_scroll_offset, 6);
+        assert!(!app.can_navigate_forward());
+
+        // Go back to a2, then branch by selecting a1 -> forward history must be cleared.
+        app.handle_key_event(ev('[', KeyModifiers::SUPER));
+        app.handle_key_event(ev('[', KeyModifiers::SUPER));
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("a2"));
+        assert!(app.can_navigate_forward());
+
+        app.handle_key_event(ev('k', KeyModifiers::NONE));
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("a1"));
+        assert!(!app.can_navigate_forward());
+
+        // Shift+[ / Shift+] resize the article panel without affecting history.
+        let w0 = app.article_width_percent;
+        let r0 = app.reader_width_percent;
+        app.handle_key_event(ev('{', KeyModifiers::SHIFT));
+        assert_eq!(app.article_width_percent, w0 - 2);
+        assert_eq!(app.reader_width_percent, r0 + 2);
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("a1"));
+
+        app.handle_key_event(ev(']', KeyModifiers::SHIFT));
+        assert_eq!(app.article_width_percent, w0);
+        assert_eq!(app.reader_width_percent, r0);
+        assert_eq!(app.selected_article().map(|a| a.id.as_str()), Some("a1"));
     }
 }

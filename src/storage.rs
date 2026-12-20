@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
-use crate::model::{Article, CurrentFilter, Feed, SmartFeedKind};
+use crate::model::{Article, ArticleSortOrder, CurrentFilter, Feed, SmartFeedKind};
+use crate::ridge::{ArticleMeta, TrainingExample};
 use crate::sample_data;
 use chrono::{DateTime, Utc};
 use rusqlite::types::ValueRef;
@@ -114,6 +115,63 @@ pub fn make_snippet(summary: Option<&str>, content: Option<&str>) -> Option<Stri
     }
 }
 
+/// Fast single-pass HTML tag stripper & whitespace collapser (no regex allocations).
+/// Returns `(plain_text_capped, full_plain_char_count)` preferring `content` over `summary`.
+pub fn plain_text_and_char_count(
+    summary: Option<&str>,
+    content: Option<&str>,
+    max_chars: usize,
+) -> (String, usize) {
+    let source = content
+        .filter(|s| !s.trim().is_empty())
+        .or(summary.filter(|s| !s.trim().is_empty()));
+    let Some(source) = source else {
+        return (String::new(), 0);
+    };
+
+    let mut out = String::with_capacity(source.len().min(max_chars));
+    let mut in_tag = false;
+    let mut pending_space = false;
+    let mut total_chars = 0usize;
+    let mut kept_chars = 0usize;
+
+    for ch in source.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                pending_space = total_chars > 0;
+            }
+            _ if in_tag => {}
+            c if c.is_whitespace() => pending_space = total_chars > 0,
+            c => {
+                if pending_space {
+                    total_chars += 1;
+                    if kept_chars < max_chars {
+                        out.push(' ');
+                        kept_chars += 1;
+                    }
+                    pending_space = false;
+                }
+                total_chars += 1;
+                if kept_chars < max_chars {
+                    out.push(c);
+                    kept_chars += 1;
+                }
+            }
+        }
+    }
+
+    let decoded = html_escape::decode_html_entities(&out).into_owned();
+    let trimmed = decoded.trim().to_string();
+    (trimmed, total_chars)
+}
+
+/// Count plain-text characters of an RSS item body (preferring `content`, falling back to `summary`).
+pub fn count_plain_chars(summary: Option<&str>, content: Option<&str>) -> usize {
+    plain_text_and_char_count(summary, content, 0).1
+}
+
 /// One SQLite connection, shared by every clone of `Database` and by the
 /// background fetch tasks.
 ///
@@ -160,6 +218,7 @@ impl Database {
         db.init_schema()?;
         let _ = db.compress_uncompressed_articles();
         let _ = db.backfill_snippets();
+        let _ = db.backfill_char_counts();
         Ok(db)
     }
 
@@ -274,6 +333,17 @@ impl Database {
         if !existing.iter().any(|c| c == "snippet") {
             conn.execute_batch("ALTER TABLE articles ADD COLUMN snippet TEXT;")?;
         }
+        if !existing.iter().any(|c| c == "rating") {
+            conn.execute_batch("ALTER TABLE articles ADD COLUMN rating INTEGER;")?;
+        }
+        if !existing.iter().any(|c| c == "score") {
+            conn.execute_batch("ALTER TABLE articles ADD COLUMN score REAL;")?;
+        }
+        if !existing.iter().any(|c| c == "char_count") {
+            conn.execute_batch(
+                "ALTER TABLE articles ADD COLUMN char_count INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
 
         conn.execute_batch(
             "
@@ -281,6 +351,9 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_articles_read_sort ON articles(read, sort_ts DESC);
             CREATE INDEX IF NOT EXISTS idx_articles_starred_sort ON articles(starred, sort_ts DESC);
             CREATE INDEX IF NOT EXISTS idx_articles_feed_sort ON articles(feed_id, sort_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_articles_rating ON articles(rating) WHERE rating IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_articles_score ON articles(score DESC);
+            CREATE INDEX IF NOT EXISTS idx_articles_unread_score ON articles(read, score DESC, sort_ts DESC);
             ",
         )?;
 
@@ -347,11 +420,13 @@ impl Database {
                 let compressed_content = article.content.as_deref().map(compress_text);
 
                 let snippet = make_snippet(article.summary.as_deref(), article.content.as_deref());
+                let char_count =
+                    count_plain_chars(article.summary.as_deref(), article.content.as_deref());
                 let sort_ts = article.published.unwrap_or(article.created_at).timestamp();
 
                 conn.execute(
-                    "INSERT OR IGNORE INTO articles (id, feed_id, feed_title, title, author, summary, content, url, published, read, starred, created_at, sort_ts, snippet)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    "INSERT OR IGNORE INTO articles (id, feed_id, feed_title, title, author, summary, content, url, published, read, starred, created_at, sort_ts, snippet, char_count)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     params![
                         article.id,
                         article.feed_id,
@@ -367,6 +442,7 @@ impl Database {
                         article.created_at.timestamp(),
                         sort_ts,
                         snippet,
+                        char_count as i64,
                     ],
                 )?;
             }
@@ -472,6 +548,47 @@ impl Database {
 
         drop(conn);
         self.set_setting("snippets_backfilled", "1")?;
+        Ok(updated)
+    }
+
+    /// One-time backfill of `char_count` for articles stored before the column existed.
+    pub fn backfill_char_counts(&self) -> Result<usize> {
+        if self.get_setting("char_counts_backfilled").as_deref() == Some("1") {
+            return Ok(0);
+        }
+
+        let mut conn = self.conn();
+        let mut items: Vec<(String, usize)> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, summary, content FROM articles WHERE char_count = 0 AND (summary IS NOT NULL OR content IS NOT NULL)",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let id: String = r.get(0)?;
+                let summary = read_body_column(r, 1)?;
+                let content = read_body_column(r, 2)?;
+                Ok((id, count_plain_chars(summary.as_deref(), content.as_deref())))
+            })?;
+            for row in rows {
+                items.push(row?);
+            }
+        }
+
+        let updated = items.len();
+        if updated > 0 {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt =
+                    tx.prepare_cached("UPDATE articles SET char_count = ?1 WHERE id = ?2")?;
+                for (id, count) in items {
+                    stmt.execute(params![count as i64, id])?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        drop(conn);
+        self.set_setting("char_counts_backfilled", "1")?;
         Ok(updated)
     }
 
@@ -601,46 +718,101 @@ impl Database {
     /// Every variant orders by the stored `sort_ts` so SQLite walks an index
     /// instead of sorting the result set.
     pub fn get_articles_by_filter(&self, filter: &CurrentFilter) -> Result<Vec<Article>> {
+        let default_sort = match filter {
+            CurrentFilter::Smart(SmartFeedKind::Recommended) => ArticleSortOrder::Score,
+            _ => ArticleSortOrder::Newest,
+        };
+        self.get_articles_by_filter_sorted(filter, default_sort)
+    }
+
+    pub fn get_articles_by_filter_sorted(
+        &self,
+        filter: &CurrentFilter,
+        sort: ArticleSortOrder,
+    ) -> Result<Vec<Article>> {
         let conn = self.conn();
         let now = Utc::now();
         let start_of_today = (now - chrono::Duration::hours(24)).timestamp();
 
-        let query = match filter {
-            CurrentFilter::Smart(SmartFeedKind::Today) => {
-                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at
+        let score_order = matches!(sort, ArticleSortOrder::Score);
+        let query = match (filter, score_order) {
+            (CurrentFilter::Smart(SmartFeedKind::Today), false) => {
+                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
                  FROM articles
                  WHERE sort_ts >= ?1
                  ORDER BY sort_ts DESC"
             }
-            CurrentFilter::Smart(SmartFeedKind::AllUnread) => {
-                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at
+            (CurrentFilter::Smart(SmartFeedKind::Today), true) => {
+                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
+                 FROM articles
+                 WHERE sort_ts >= ?1
+                 ORDER BY COALESCE(score, -1.0) DESC, sort_ts DESC"
+            }
+            (CurrentFilter::Smart(SmartFeedKind::Recommended), _) => {
+                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
+                 FROM articles
+                 WHERE read = 0
+                 ORDER BY COALESCE(score, -1.0) DESC, sort_ts DESC"
+            }
+            (CurrentFilter::Smart(SmartFeedKind::AllUnread), false) => {
+                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
                  FROM articles
                  WHERE read = 0
                  ORDER BY sort_ts DESC"
             }
-            CurrentFilter::Smart(SmartFeedKind::Starred) => {
-                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at
+            (CurrentFilter::Smart(SmartFeedKind::AllUnread), true) => {
+                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
+                 FROM articles
+                 WHERE read = 0
+                 ORDER BY COALESCE(score, -1.0) DESC, sort_ts DESC"
+            }
+            (CurrentFilter::Smart(SmartFeedKind::Starred), false) => {
+                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
                  FROM articles
                  WHERE starred = 1
                  ORDER BY sort_ts DESC"
             }
-            CurrentFilter::Smart(SmartFeedKind::AllArticles) => {
-                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at
+            (CurrentFilter::Smart(SmartFeedKind::Starred), true) => {
+                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
+                 FROM articles
+                 WHERE starred = 1
+                 ORDER BY COALESCE(score, -1.0) DESC, sort_ts DESC"
+            }
+            (CurrentFilter::Smart(SmartFeedKind::AllArticles), false) => {
+                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
                  FROM articles
                  ORDER BY sort_ts DESC"
             }
-            CurrentFilter::Folder(_) => {
-                "SELECT a.id, a.feed_id, a.feed_title, a.title, a.author, a.snippet, a.url, a.published, a.read, a.starred, a.created_at
+            (CurrentFilter::Smart(SmartFeedKind::AllArticles), true) => {
+                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
+                 FROM articles
+                 ORDER BY COALESCE(score, -1.0) DESC, sort_ts DESC"
+            }
+            (CurrentFilter::Folder(_), false) => {
+                "SELECT a.id, a.feed_id, a.feed_title, a.title, a.author, a.snippet, a.url, a.published, a.read, a.starred, a.created_at, a.rating, a.score, a.char_count
                  FROM articles a
                  JOIN feeds f ON a.feed_id = f.id
                  WHERE f.folder = ?1
                  ORDER BY a.sort_ts DESC"
             }
-            CurrentFilter::Feed(_) => {
-                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at
+            (CurrentFilter::Folder(_), true) => {
+                "SELECT a.id, a.feed_id, a.feed_title, a.title, a.author, a.snippet, a.url, a.published, a.read, a.starred, a.created_at, a.rating, a.score, a.char_count
+                 FROM articles a
+                 JOIN feeds f ON a.feed_id = f.id
+                 WHERE f.folder = ?1
+                 ORDER BY COALESCE(a.score, -1.0) DESC, a.sort_ts DESC"
+            }
+            (CurrentFilter::Feed(_), false) => {
+                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
                  FROM articles
                  WHERE feed_id = ?1
                  ORDER BY sort_ts DESC"
+            }
+            (CurrentFilter::Feed(_), true) => {
+                "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
+                 FROM articles
+                 WHERE feed_id = ?1
+                 ORDER BY COALESCE(score, -1.0) DESC, sort_ts DESC"
             }
         };
         let mut stmt = conn.prepare_cached(query)?;
@@ -656,6 +828,9 @@ impl Database {
             let pub_ts: Option<i64> = row.get(7)?;
             let created_ts: i64 = row.get(10)?;
             let snippet: Option<String> = row.get(5)?;
+            let rating: Option<i64> = row.get(11)?;
+            let score: Option<f64> = row.get(12)?;
+            let char_count: i64 = row.get(13)?;
 
             articles.push(Article {
                 id: row.get(0)?,
@@ -670,6 +845,9 @@ impl Database {
                 read: row.get::<_, i32>(8)? == 1,
                 starred: row.get::<_, i32>(9)? == 1,
                 created_at: DateTime::from_timestamp(created_ts, 0).unwrap_or(now),
+                rating: rating.and_then(|v| (1..=9).contains(&v).then_some(v as u8)),
+                score: score.map(|s| s as f32),
+                char_count: char_count.max(0) as usize,
             });
         }
 
@@ -703,8 +881,8 @@ impl Database {
         // One prepared statement for the whole batch instead of re-parsing the
         // upsert per article; feed syncs push hundreds of rows at a time.
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO articles (id, feed_id, feed_title, title, author, summary, content, url, published, read, starred, created_at, sort_ts, snippet)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            "INSERT INTO articles (id, feed_id, feed_title, title, author, summary, content, url, published, read, starred, created_at, sort_ts, snippet, char_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(id) DO UPDATE SET
                     feed_title = excluded.feed_title,
                     title = excluded.title,
@@ -714,7 +892,8 @@ impl Database {
                     url = excluded.url,
                     published = COALESCE(excluded.published, articles.published),
                     sort_ts = excluded.sort_ts,
-                    snippet = COALESCE(excluded.snippet, articles.snippet)",
+                    snippet = COALESCE(excluded.snippet, articles.snippet),
+                    char_count = CASE WHEN excluded.char_count > 0 THEN excluded.char_count ELSE articles.char_count END",
         )?;
 
         for a in articles {
@@ -722,6 +901,11 @@ impl Database {
             let compressed_content = a.content.as_deref().map(compress_text);
 
             let snippet = make_snippet(a.summary.as_deref(), a.content.as_deref());
+            let char_count = if a.char_count > 0 {
+                a.char_count
+            } else {
+                count_plain_chars(a.summary.as_deref(), a.content.as_deref())
+            };
             let sort_ts = a.published.unwrap_or(a.created_at).timestamp();
 
             let changed = stmt.execute(params![
@@ -739,6 +923,7 @@ impl Database {
                 a.created_at.timestamp(),
                 sort_ts,
                 snippet,
+                char_count as i64,
             ])?;
             inserted_count += changed;
         }
@@ -766,6 +951,181 @@ impl Database {
         Ok(())
     }
 
+    /// Set or clear an explicit user rating (`1..=9`, or `None` to unlabel).
+    pub fn set_article_rating(&self, article_id: &str, rating: Option<u8>) -> Result<()> {
+        let val = rating.map(|r| r.clamp(1, 9) as i64);
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE articles SET rating = ?1 WHERE id = ?2",
+            params![val, article_id],
+        )?;
+        Ok(())
+    }
+
+    /// Batch-write predicted ridge scores in a single transaction.
+    pub fn update_article_scores(&self, scores: &[(String, f32)]) -> Result<usize> {
+        if scores.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare_cached("UPDATE articles SET score = ?1 WHERE id = ?2")?;
+            for (id, score) in scores {
+                updated += stmt.execute(params![*score as f64, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Fetch `(id, title, plain_body)` for articles whose IDs are not in `already_embedded`.
+    /// Also updates `char_count` in place for any row whose `char_count` was 0.
+    pub fn get_unembedded_article_texts(
+        &self,
+        already_embedded: &HashSet<String>,
+        max_body_chars: usize,
+    ) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, summary, content FROM articles ORDER BY sort_ts DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            if already_embedded.contains(&id) {
+                return Ok(None);
+            }
+            let title: String = r.get(1)?;
+            let summary = read_body_column(r, 2)?;
+            let content = read_body_column(r, 3)?;
+            let (body, _) =
+                plain_text_and_char_count(summary.as_deref(), content.as_deref(), max_body_chars);
+            Ok(Some((id, title, body)))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(item) = row? {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch all explicitly labeled supervised training examples (`rating IS NOT NULL`).
+    pub fn get_training_examples(&self) -> Result<Vec<TrainingExample>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, feed_id, author, char_count, rating
+             FROM articles
+             WHERE rating IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let rating: i64 = r.get(4)?;
+            Ok(if (1..=9).contains(&rating) {
+                Some(TrainingExample {
+                    meta: ArticleMeta {
+                        id: r.get(0)?,
+                        feed_id: r.get(1)?,
+                        author: r.get(2)?,
+                        char_count: r.get::<_, i64>(3)?.max(0) as usize,
+                    },
+                    rating: rating as u8,
+                })
+            } else {
+                None
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(ex) = row? {
+                out.push(ex);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch lightweight metadata for every article (no decompression) for fast batch scoring.
+    pub fn get_all_article_metas(&self) -> Result<Vec<ArticleMeta>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, feed_id, author, char_count FROM articles",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ArticleMeta {
+                id: r.get(0)?,
+                feed_id: r.get(1)?,
+                author: r.get(2)?,
+                char_count: r.get::<_, i64>(3)?.max(0) as usize,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Returns `(explicit_rated, scored_articles)`.
+    pub fn get_scoring_stats(&self) -> Result<(usize, usize)> {
+        let conn = self.conn();
+        let (rated, scored): (i64, i64) = conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN rating IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN score IS NOT NULL THEN 1 ELSE 0 END), 0)
+             FROM articles",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((rated as usize, scored as usize))
+    }
+
+    /// Fetch top-`limit` unread articles ranked by ridge score (used by CLI `--score-top`).
+    pub fn get_top_scored_unread(&self, limit: usize) -> Result<Vec<Article>> {
+        let conn = self.conn();
+        let now = Utc::now();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, feed_id, feed_title, title, author, snippet, url, published, read, starred, created_at, rating, score, char_count
+             FROM articles
+             WHERE read = 0
+             ORDER BY COALESCE(score, -1.0) DESC, sort_ts DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let pub_ts: Option<i64> = row.get(7)?;
+            let created_ts: i64 = row.get(10)?;
+            let snippet: Option<String> = row.get(5)?;
+            let rating: Option<i64> = row.get(11)?;
+            let score: Option<f64> = row.get(12)?;
+            let char_count: i64 = row.get(13)?;
+            Ok(Article {
+                id: row.get(0)?,
+                feed_id: row.get(1)?,
+                feed_title: row.get(2)?,
+                title: row.get(3)?,
+                author: row.get(4)?,
+                summary: snippet.filter(|s| !s.is_empty()),
+                content: None,
+                url: row.get(6)?,
+                published: pub_ts.and_then(|ts| DateTime::from_timestamp(ts, 0)),
+                read: row.get::<_, i32>(8)? == 1,
+                starred: row.get::<_, i32>(9)? == 1,
+                created_at: DateTime::from_timestamp(created_ts, 0).unwrap_or(now),
+                rating: rating.and_then(|v| (1..=9).contains(&v).then_some(v as u8)),
+                score: score.map(|s| s as f32),
+                char_count: char_count.max(0) as usize,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn mark_all_read_in_filter(&self, filter: &CurrentFilter) -> Result<()> {
         let conn = self.conn();
         let now = Utc::now();
@@ -778,7 +1138,9 @@ impl Database {
                     params![start_of_today],
                 )?;
             }
-            CurrentFilter::Smart(SmartFeedKind::AllUnread) | CurrentFilter::Smart(SmartFeedKind::AllArticles) => {
+            CurrentFilter::Smart(SmartFeedKind::AllUnread)
+            | CurrentFilter::Smart(SmartFeedKind::Recommended)
+            | CurrentFilter::Smart(SmartFeedKind::AllArticles) => {
                 conn.execute("UPDATE articles SET read = 1", [])?;
             }
             CurrentFilter::Smart(SmartFeedKind::Starred) => {

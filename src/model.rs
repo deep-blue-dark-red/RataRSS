@@ -32,7 +32,7 @@ impl Feed {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Article {
     pub id: String,
     pub feed_id: String,
@@ -46,6 +46,15 @@ pub struct Article {
     pub read: bool,
     pub starred: bool,
     pub created_at: DateTime<Utc>,
+    /// Explicit supervised user rating `1..=9` (`9` best, `1` worst), or `None` if unlabeled.
+    #[serde(default)]
+    pub rating: Option<u8>,
+    /// Ridge-regression predicted relevance score normalized to `[0.0, 1.0]`.
+    #[serde(default)]
+    pub score: Option<f32>,
+    /// Plain-text character count of the RSS item body/summary.
+    #[serde(default)]
+    pub char_count: usize,
 }
 
 /// A borrowed view of the article list as it is currently displayed: the full
@@ -83,6 +92,7 @@ impl<'a> ArticleSlice<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SmartFeedKind {
     Today,
+    Recommended,
     AllUnread,
     Starred,
     AllArticles,
@@ -92,6 +102,7 @@ impl SmartFeedKind {
     pub fn title(&self) -> &'static str {
         match self {
             SmartFeedKind::Today => "Today",
+            SmartFeedKind::Recommended => "For You",
             SmartFeedKind::AllUnread => "All Unread",
             SmartFeedKind::Starred => "Starred",
             SmartFeedKind::AllArticles => "All Articles",
@@ -101,9 +112,33 @@ impl SmartFeedKind {
     pub fn icon(&self) -> &'static str {
         match self {
             SmartFeedKind::Today => "☀️",
+            SmartFeedKind::Recommended => "✨",
             SmartFeedKind::AllUnread => "🔵",
             SmartFeedKind::Starred => "⭐",
             SmartFeedKind::AllArticles => "📜",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ArticleSortOrder {
+    #[default]
+    Newest,
+    Score,
+}
+
+impl ArticleSortOrder {
+    pub fn toggle(self) -> Self {
+        match self {
+            ArticleSortOrder::Newest => ArticleSortOrder::Score,
+            ArticleSortOrder::Score => ArticleSortOrder::Newest,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ArticleSortOrder::Newest => "Newest",
+            ArticleSortOrder::Score => "Score",
         }
     }
 }

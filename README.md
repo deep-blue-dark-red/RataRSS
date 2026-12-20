@@ -175,6 +175,8 @@ at a website rather than a feed and RataRSS will discover the feed for you.
 | `1` `2` `3` | Sidebar / articles / reader |
 | `j` `k` · arrows · wheel | Move and scroll |
 | `g` / `G` | Top / bottom |
+| `Cmd+[` / `Cmd+]` (`[` / `]`) | Back / forward history |
+| `Shift+[` / `Shift+]` | Resize article panel |
 | `Enter` | Open selection |
 | `Ctrl+A` / `Ctrl+F` | Fuzzy find articles / feeds |
 | `m` / `M` | Mark read / mark all read |

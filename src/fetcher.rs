@@ -131,6 +131,11 @@ impl FeedFetcher {
 
             let published: Option<DateTime<Utc>> = entry.published.or(entry.updated);
 
+            let char_count = crate::storage::count_plain_chars(
+                summary.as_deref(),
+                content_html.as_deref(),
+            );
+
             articles.push(Article {
                 id: entry_id,
                 feed_id: feed.id.clone(),
@@ -144,6 +149,9 @@ impl FeedFetcher {
                 read: false,
                 starred: false,
                 created_at: now,
+                rating: None,
+                score: None,
+                char_count,
             });
         }
 

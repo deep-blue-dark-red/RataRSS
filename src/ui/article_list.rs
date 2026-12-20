@@ -1,4 +1,4 @@
-use crate::model::{ActivePane, ArticleSlice};
+use crate::model::{ActivePane, ArticleSlice, ArticleSortOrder};
 use crate::theme::Theme;
 use chrono::{DateTime, Utc};
 
@@ -62,9 +62,8 @@ pub struct ArticleListView<'a> {
     pub scroll_offset: usize,
     pub show_icons: bool,
     pub padding: u16,
-    /// Gap between cards in *half* rows: 0 = flush, 1 = half a row on average,
-    /// 2 = a full row.
     pub spacing: u16,
+    pub sort_order: ArticleSortOrder,
 }
 
 impl<'a> Widget for ArticleListView<'a> {
@@ -81,10 +80,14 @@ impl<'a> Widget for ArticleListView<'a> {
         } else {
             String::new()
         };
+        let sort_tag = match self.sort_order {
+            ArticleSortOrder::Score => " [Score]",
+            ArticleSortOrder::Newest => "",
+        };
         let pane_title = if self.show_icons {
-            format!(" 📰 {}{count_str} ", self.header_title)
+            format!(" 📰 {}{count_str}{sort_tag} ", self.header_title)
         } else {
-            format!(" {}{count_str} ", self.header_title)
+            format!(" {}{count_str}{sort_tag} ", self.header_title)
         };
 
         let block = Block::default()
@@ -253,7 +256,7 @@ impl<'a> Widget for ArticleListView<'a> {
                 buf.set_line(text_x, y + 1, &line2, text_width);
             }
 
-            // Line 3: Feed Name (accent) + Relative Timestamp (aligned right)
+            // Line 3: Feed Name (accent) + [Rating / Score] + Relative Timestamp (aligned right)
             let feed_tag = &article.feed_title;
             if rows > 2 {
                 let time_str =
@@ -263,11 +266,50 @@ impl<'a> Widget for ArticleListView<'a> {
                     Style::default().fg(self.theme.article_meta_fg).add_modifier(Modifier::BOLD),
                 );
                 let feed_width = unicode_width::UnicodeWidthStr::width(feed_tag.as_str()) + 3;
-                let time_width = time_str.len() + 1;
 
                 buf.set_span(text_x, y + 2, &feed_span, text_width);
 
-                if (text_width as usize) > feed_width + time_width + 1 {
+                // Build compact right-aligned metadata: optional [rating], optional score, relative time.
+                let mut right_spans: Vec<Span<'_>> = Vec::with_capacity(3);
+                let mut right_width: usize = 0;
+
+                if let Some(r) = article.rating {
+                    let s = format!("[{r}] ");
+                    right_width += s.len();
+                    right_spans.push(Span::styled(
+                        s,
+                        Style::default()
+                            .fg(self.theme.article_star)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+
+                if let Some(sc) = article.score {
+                    let s = format!("{sc:.2} ");
+                    right_width += s.len();
+                    let style = if sc >= 0.70 {
+                        Style::default()
+                            .fg(self.theme.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else if sc >= 0.45 {
+                        Style::default().fg(self.theme.fg_dim)
+                    } else {
+                        Style::default().fg(self.theme.fg_subtle)
+                    };
+                    right_spans.push(Span::styled(s, style));
+                }
+
+                right_width += time_str.len();
+                right_spans.push(Span::styled(
+                    time_str.as_str(),
+                    Style::default().fg(self.theme.fg_subtle),
+                ));
+
+                if (text_width as usize) > feed_width + right_width + 1 {
+                    let right_x = text_x + text_width - (right_width as u16);
+                    let right_line = Line::from(right_spans);
+                    buf.set_line(right_x, y + 2, &right_line, right_width as u16);
+                } else if (text_width as usize) > feed_width + time_str.len() + 2 {
                     let time_span =
                         Span::styled(time_str.as_str(), Style::default().fg(self.theme.fg_subtle));
                     let time_x = text_x + text_width - (time_str.len() as u16);

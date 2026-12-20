@@ -30,6 +30,10 @@ pub struct KeyBindingsConfig {
     pub toggle_read: String,
     pub mark_all_read: String,
     pub toggle_star: String,
+    #[serde(default = "default_toggle_sort")]
+    pub toggle_sort_order: String,
+    #[serde(default = "default_embed_and_train")]
+    pub embed_and_train: String,
     pub open_browser: String,
     pub copy_url: String,
     pub focus_next_pane: String,
@@ -45,6 +49,10 @@ pub struct KeyBindingsConfig {
     pub jump_top: String,
     pub jump_bottom: String,
     pub select_enter: String,
+    #[serde(default = "default_history_back")]
+    pub history_back: String,
+    #[serde(default = "default_history_forward")]
+    pub history_forward: String,
     pub resize_sidebar_dec: String,
     pub resize_sidebar_inc: String,
     pub resize_article_dec: String,
@@ -72,13 +80,15 @@ impl Default for KeyBindingsConfig {
             toggle_read: "m".to_string(),
             mark_all_read: "M".to_string(),
             toggle_star: "s".to_string(),
+            toggle_sort_order: default_toggle_sort(),
+            embed_and_train: default_embed_and_train(),
             open_browser: "o".to_string(),
             copy_url: "y".to_string(),
             focus_next_pane: "tab, l, right".to_string(),
             focus_prev_pane: "backtab, h, left".to_string(),
-            focus_sidebar: "1".to_string(),
-            focus_article_list: "2".to_string(),
-            focus_reader: "3".to_string(),
+            focus_sidebar: "1, alt+1".to_string(),
+            focus_article_list: "2, alt+2".to_string(),
+            focus_reader: "3, alt+3".to_string(),
             nav_down: "j, down".to_string(),
             nav_up: "k, up".to_string(),
             page_down: "pagedown".to_string(),
@@ -87,10 +97,12 @@ impl Default for KeyBindingsConfig {
             jump_top: "g, home".to_string(),
             jump_bottom: "G, end".to_string(),
             select_enter: "enter".to_string(),
+            history_back: default_history_back(),
+            history_forward: default_history_forward(),
             resize_sidebar_dec: "<".to_string(),
             resize_sidebar_inc: ">".to_string(),
-            resize_article_dec: "[".to_string(),
-            resize_article_inc: "]".to_string(),
+            resize_article_dec: "shift+[".to_string(),
+            resize_article_inc: "shift+]".to_string(),
             resize_reader_inc: "+".to_string(),
             resize_reader_dec: "-".to_string(),
             reset_layout: "=".to_string(),
@@ -102,16 +114,37 @@ fn default_search_feeds() -> String {
     "ctrl+f".to_string()
 }
 
+fn default_toggle_sort() -> String {
+    "S".to_string()
+}
+
+fn default_embed_and_train() -> String {
+    "E".to_string()
+}
+
+fn default_history_back() -> String {
+    "cmd+[, [".to_string()
+}
+
+fn default_history_forward() -> String {
+    "cmd+], ]".to_string()
+}
+
 impl KeyBindingsConfig {
-    /// Move configs written before feed search onto the new defaults.
+    /// Move configs written before feed search or navigation history onto the
+    /// new defaults.
     ///
-    /// `ctrl+f` used to mean "search articles" and now means "search feeds", so
-    /// a config still carrying the old default would leave the user with no
-    /// binding for article search at all. Only the untouched default is
-    /// migrated; a custom binding is left exactly as the user set it.
+    /// Only untouched previous defaults are migrated; custom bindings are left
+    /// exactly as the user set them.
     pub fn migrate(&mut self) {
         if self.search == "ctrl+f, ctrl+s" {
             self.search = "ctrl+a".to_string();
+        }
+        if self.resize_article_dec == "[" {
+            self.resize_article_dec = "shift+[".to_string();
+        }
+        if self.resize_article_inc == "]" {
+            self.resize_article_inc = "shift+]".to_string();
         }
     }
 }
@@ -132,6 +165,33 @@ pub fn key_matches(event: &KeyEvent, binding: &str) -> bool {
     false
 }
 
+fn shifted_symbol(c: char) -> Option<char> {
+    match c {
+        '[' => Some('{'),
+        ']' => Some('}'),
+        ',' => Some('<'),
+        '.' => Some('>'),
+        '/' => Some('?'),
+        ';' => Some(':'),
+        '\'' => Some('"'),
+        '\\' => Some('|'),
+        '-' => Some('_'),
+        '=' => Some('+'),
+        '`' => Some('~'),
+        '1' => Some('!'),
+        '2' => Some('@'),
+        '3' => Some('#'),
+        '4' => Some('$'),
+        '5' => Some('%'),
+        '6' => Some('^'),
+        '7' => Some('&'),
+        '8' => Some('*'),
+        '9' => Some('('),
+        '0' => Some(')'),
+        _ => None,
+    }
+}
+
 fn single_key_matches(event: &KeyEvent, spec: &str) -> bool {
     if spec.is_empty() {
         return false;
@@ -140,17 +200,21 @@ fn single_key_matches(event: &KeyEvent, spec: &str) -> bool {
     let has_ctrl = lower.contains("ctrl+") || lower.contains("control+");
     let has_alt = lower.contains("alt+");
     let has_shift = lower.contains("shift+");
+    let has_super = lower.contains("cmd+")
+        || lower.contains("command+")
+        || lower.contains("super+")
+        || lower.contains("meta+");
 
-    if has_ctrl && !event.modifiers.contains(KeyModifiers::CONTROL) {
+    let event_has_super = event.modifiers.contains(KeyModifiers::SUPER)
+        || event.modifiers.contains(KeyModifiers::META);
+
+    if has_ctrl != event.modifiers.contains(KeyModifiers::CONTROL) {
         return false;
     }
-    if !has_ctrl && event.modifiers.contains(KeyModifiers::CONTROL) {
+    if has_alt != event.modifiers.contains(KeyModifiers::ALT) {
         return false;
     }
-    if has_alt && !event.modifiers.contains(KeyModifiers::ALT) {
-        return false;
-    }
-    if !has_alt && event.modifiers.contains(KeyModifiers::ALT) {
+    if has_super != event_has_super {
         return false;
     }
 
@@ -158,11 +222,23 @@ fn single_key_matches(event: &KeyEvent, spec: &str) -> bool {
         .replace("ctrl+", "")
         .replace("control+", "")
         .replace("alt+", "")
-        .replace("shift+", "");
+        .replace("shift+", "")
+        .replace("cmd+", "")
+        .replace("command+", "")
+        .replace("super+", "")
+        .replace("meta+", "");
 
     match key_name.as_str() {
-        "tab" => event.code == KeyCode::Tab,
-        "backtab" | "shift+tab" => {
+        "tab" => {
+            if has_shift {
+                event.code == KeyCode::BackTab
+                    || (event.code == KeyCode::Tab
+                        && event.modifiers.contains(KeyModifiers::SHIFT))
+            } else {
+                event.code == KeyCode::Tab && !event.modifiers.contains(KeyModifiers::SHIFT)
+            }
+        }
+        "backtab" => {
             event.code == KeyCode::BackTab
                 || (event.code == KeyCode::Tab && event.modifiers.contains(KeyModifiers::SHIFT))
         }
@@ -200,10 +276,16 @@ fn single_key_matches(event: &KeyEvent, spec: &str) -> bool {
                             || (c.to_ascii_uppercase() == spec_char
                                 && event.modifiers.contains(KeyModifiers::SHIFT))
                     } else if has_shift {
-                        c.to_ascii_lowercase() == spec_char.to_ascii_lowercase()
-                            && event.modifiers.contains(KeyModifiers::SHIFT)
+                        (c.to_ascii_lowercase() == spec_char.to_ascii_lowercase()
+                            && event.modifiers.contains(KeyModifiers::SHIFT))
+                            || (spec_char.is_ascii_lowercase()
+                                && c == spec_char.to_ascii_uppercase())
+                            || shifted_symbol(spec_char) == Some(c)
                     } else {
                         c == spec_char
+                            && !(event.modifiers.contains(KeyModifiers::SHIFT)
+                                && (spec_char.is_ascii_lowercase()
+                                    || matches!(spec_char, '[' | ']')))
                     }
                 }
                 _ => false,

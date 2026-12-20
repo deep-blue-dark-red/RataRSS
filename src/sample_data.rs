@@ -104,6 +104,9 @@ pub fn sample_articles() -> Vec<Article> {
             read: false,
             starred: true,
             created_at: now - Duration::minutes(15),
+            rating: None,
+            score: None,
+            char_count: 850,
         },
         Article {
             id: "hn-dont-enjoy-internet".to_string(),
@@ -126,6 +129,9 @@ pub fn sample_articles() -> Vec<Article> {
             read: false,
             starred: false,
             created_at: now - Duration::minutes(48),
+            rating: None,
+            score: None,
+            char_count: 720,
         },
         Article {
             id: "mr-morocco-facts".to_string(),
@@ -146,6 +152,9 @@ pub fn sample_articles() -> Vec<Article> {
             read: false,
             starred: false,
             created_at: now - Duration::hours(2),
+            rating: None,
+            score: None,
+            char_count: 540,
         },
         Article {
             id: "ft-yield-curve".to_string(),
@@ -161,6 +170,9 @@ pub fn sample_articles() -> Vec<Article> {
             read: true,
             starred: false,
             created_at: now - Duration::hours(3),
+            rating: None,
+            score: None,
+            char_count: 340,
         },
         Article {
             id: "ars-ai-boom".to_string(),
@@ -176,6 +188,9 @@ pub fn sample_articles() -> Vec<Article> {
             read: true,
             starred: false,
             created_at: now - Duration::hours(4),
+            rating: None,
+            score: None,
+            char_count: 290,
         },
         Article {
             id: "rust-blog-update".to_string(),
@@ -199,6 +214,9 @@ pub fn sample_articles() -> Vec<Article> {
             read: false,
             starred: true,
             created_at: now - Duration::hours(6),
+            rating: None,
+            score: None,
+            char_count: 510,
         },
     ]
 }

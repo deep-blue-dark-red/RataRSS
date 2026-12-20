@@ -1,7 +1,14 @@
 use crate::config::{AppConfig, KeyBindingsConfig};
+use crate::embedder::{LatticeEmbedder, FULL_DIM, MODEL_TAG};
+use crate::embedding_db::Int8EmbeddingDb;
 use crate::fetcher::FeedFetcher;
-use crate::model::{ActivePane, Article, ArticleSlice, CurrentFilter, Feed, SidebarItem, SmartFeedKind};
+use crate::model::{
+    ActivePane, Article, ArticleSlice, ArticleSortOrder, CurrentFilter, Feed, SidebarItem,
+    SmartFeedKind,
+};
 use crate::opml::{export_opml, parse_opml_file};
+use crate::ridge::{normalize_rating, RidgeConfig, RidgeModel};
+use crate::scoring::{run_full_pipeline, train_and_score_all, PipelineRunSummary};
 use crate::storage::{Database, UnreadCounts};
 use crate::theme::Theme;
 use crate::ui::modals::{ConfigSubView, ModalHelper};
@@ -42,10 +49,43 @@ pub enum AppEvent {
         articles: Vec<Article>,
         error: Option<String>,
     },
+    EmbeddingProgress(String),
+    EmbeddingFinished {
+        summary: Option<PipelineRunSummary>,
+        error: Option<String>,
+        quiet: bool,
+    },
+    RetrainFinished {
+        scored: usize,
+        error: Option<String>,
+    },
 }
 
+/// Snapshot of a visited view and article for back/forward navigation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub filter: CurrentFilter,
+    pub sort_order: ArticleSortOrder,
+    pub search_query: String,
+    pub article_id: Option<String>,
+    pub article_idx: usize,
+    pub reader_scroll_offset: usize,
+}
+
+impl HistoryEntry {
+    fn same_location(&self, other: &Self) -> bool {
+        self.filter == other.filter
+            && self.sort_order == other.sort_order
+            && self.search_query == other.search_query
+            && self.article_id == other.article_id
+    }
+}
+
+/// Maximum number of entries kept in the back/forward navigation history.
+const MAX_NAV_HISTORY: usize = 200;
+
 /// Rows listed in the keybindings sub-view.
-const KEYBIND_ROWS: usize = 26;
+const KEYBIND_ROWS: usize = 31;
 
 /// Number of rows in the main configuration menu.
 const CONFIG_MENU_ITEMS: usize = 11;
@@ -94,6 +134,7 @@ pub struct App {
 
     // Article List State
     pub current_filter: CurrentFilter,
+    pub sort_order: ArticleSortOrder,
     pub current_view_title: String,
     pub current_view_unread_count: usize,
     pub articles: Vec<Article>,
@@ -117,6 +158,10 @@ pub struct App {
     /// Fuzzy filter over the sidebar's feeds (`ctrl+f`).
     pub feed_search_query: String,
     pub is_searching_feeds: bool,
+
+    // Navigation History (back / forward)
+    nav_history: Vec<HistoryEntry>,
+    nav_history_idx: usize,
 
     // Modals & Popups
     pub show_config_modal: bool,
@@ -144,6 +189,10 @@ pub struct App {
 
     // Async & Sync Status
     pub is_syncing: bool,
+    pub is_embedding: bool,
+    pub embedding_status: Option<String>,
+    pub emb_db_dir: std::path::PathBuf,
+    pub ridge_model_path: std::path::PathBuf,
     pub pending_fetches: usize,
     pub sync_start_time: Option<Instant>,
     pub tick_count: usize,
@@ -158,6 +207,39 @@ pub struct App {
 impl App {
     pub fn new(tokio_handle: Handle) -> Result<Self, Box<dyn std::error::Error>> {
         let db = Database::new()?;
+        Self::with_paths(
+            tokio_handle,
+            db,
+            Int8EmbeddingDb::default_dir(),
+            RidgeModel::default_path(),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn with_db(
+        tokio_handle: Handle,
+        db: Database,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let base = db
+            .get_path()
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(std::env::temp_dir);
+        let tag = uuid::Uuid::new_v4();
+        Self::with_paths(
+            tokio_handle,
+            db,
+            base.join(format!("ratarss-emb-{tag}")),
+            base.join(format!("ratarss-ridge-{tag}.json")),
+        )
+    }
+
+    fn with_paths(
+        tokio_handle: Handle,
+        db: Database,
+        emb_db_dir: std::path::PathBuf,
+        ridge_model_path: std::path::PathBuf,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let config = AppConfig::load();
         let theme = Theme::by_name(&config.theme);
         let all_themes = Theme::all_presets();
@@ -186,6 +268,7 @@ impl App {
             collapsed_folders: std::collections::HashSet::new(),
 
             current_filter: CurrentFilter::Smart(SmartFeedKind::Today),
+            sort_order: ArticleSortOrder::Newest,
             current_view_title: "Today".to_string(),
             current_view_unread_count: 0,
             articles: Vec::new(),
@@ -201,6 +284,9 @@ impl App {
             is_searching: false,
             feed_search_query: String::new(),
             is_searching_feeds: false,
+
+            nav_history: Vec::new(),
+            nav_history_idx: 0,
 
             show_config_modal: false,
             config_menu_selected_idx: 0,
@@ -226,6 +312,10 @@ impl App {
             show_delete_modal: false,
 
             is_syncing: false,
+            is_embedding: false,
+            embedding_status: None,
+            emb_db_dir,
+            ridge_model_path,
             pending_fetches: 0,
             sync_start_time: None,
             tick_count: 0,
@@ -238,6 +328,8 @@ impl App {
         };
 
         app.reload_data();
+        app.nav_history.push(app.capture_history_entry());
+        app.nav_history_idx = 0;
 
         if config.auto_refresh_on_startup {
             app.refresh_all_feeds();
@@ -306,6 +398,10 @@ impl App {
         // 1. Smart Feeds Header & Items
         items.push(SidebarItem::SmartHeader);
         items.push(SidebarItem::Smart(SmartFeedKind::Today, self.unread_counts.today));
+        items.push(SidebarItem::Smart(
+            SmartFeedKind::Recommended,
+            self.unread_counts.all_unread,
+        ));
         items.push(SidebarItem::Smart(SmartFeedKind::AllUnread, self.unread_counts.all_unread));
         items.push(SidebarItem::Smart(SmartFeedKind::Starred, self.unread_counts.starred));
         items.push(SidebarItem::Smart(SmartFeedKind::AllArticles, self.unread_counts.all_articles));
@@ -369,8 +465,11 @@ impl App {
         }
     }
 
-    pub fn reload_articles(&mut self) {
-        if let Ok(articles) = self.db.get_articles_by_filter(&self.current_filter) {
+    fn reload_articles_keep_read(&mut self) {
+        if let Ok(articles) = self
+            .db
+            .get_articles_by_filter_sorted(&self.current_filter, self.sort_order)
+        {
             self.articles = articles;
         } else {
             self.articles.clear();
@@ -388,6 +487,10 @@ impl App {
         }
 
         self.reader_scroll_offset = 0;
+    }
+
+    pub fn reload_articles(&mut self) {
+        self.reload_articles_keep_read();
 
         // Auto mark read if configured and in reader pane
         if self.config.mark_read_on_open && self.active_pane == ActivePane::Reader {
@@ -558,6 +661,7 @@ impl App {
         self.tick_count = self.tick_count.wrapping_add(1);
 
         let mut had_updates = false;
+        let mut sync_just_finished = false;
         while let Ok(event) = self.event_receiver.try_recv() {
             match event {
                 AppEvent::FeedRefreshFinished {
@@ -570,6 +674,7 @@ impl App {
                     if self.pending_fetches == 0 {
                         self.is_syncing = false;
                         self.sync_start_time = None;
+                        sync_just_finished = true;
                     }
 
                     if success {
@@ -589,6 +694,7 @@ impl App {
                     if self.pending_fetches == 0 {
                         self.is_syncing = false;
                         self.sync_start_time = None;
+                        sync_just_finished = true;
                     }
 
                     if let Some(f) = feed {
@@ -604,7 +710,60 @@ impl App {
                         self.modal_error = Some(err);
                     }
                 }
+                AppEvent::EmbeddingProgress(msg) => {
+                    self.embedding_status = Some(msg);
+                    had_updates = true;
+                }
+                AppEvent::EmbeddingFinished {
+                    summary,
+                    error,
+                    quiet,
+                } => {
+                    self.is_embedding = false;
+                    self.embedding_status = None;
+                    if let Some(sum) = summary {
+                        if !quiet || sum.embed.newly_embedded > 0 || sum.train.is_some() {
+                            let msg = match sum.train {
+                                Some(t) => format!(
+                                    "Embedded +{} ({} total), scored {} (λ={:.2})",
+                                    sum.embed.newly_embedded,
+                                    sum.embed.total_embedded,
+                                    t.scored_count,
+                                    t.lambda
+                                ),
+                                None => format!(
+                                    "Embedded +{} ({} total). Rate articles 1-9 to train scorer.",
+                                    sum.embed.newly_embedded, sum.embed.total_embedded
+                                ),
+                            };
+                            self.set_toast(msg);
+                        }
+                        had_updates = true;
+                    } else if let Some(err) = error {
+                        if !quiet {
+                            self.set_toast(format!("Embedding error: {err}"));
+                        }
+                        had_updates = true;
+                    }
+                }
+                AppEvent::RetrainFinished { scored, error } => {
+                    self.is_embedding = false;
+                    self.embedding_status = None;
+                    if let Some(err) = error {
+                        self.set_toast(format!("Retrain notice: {err}"));
+                    } else if scored > 0 {
+                        had_updates = true;
+                    }
+                }
             }
+        }
+
+        // Auto-embed newly synced articles in the background if the model is already cached.
+        if sync_just_finished
+            && !self.is_embedding
+            && LatticeEmbedder::status(&LatticeEmbedder::default_model_dir()).ready
+        {
+            self.start_embedding_and_scoring(true);
         }
 
         // Failsafe timeout for background syncing (15 seconds max)
@@ -633,7 +792,7 @@ impl App {
             }
         }
 
-        had_updates || self.is_syncing || self.modal_is_loading
+        had_updates || self.is_syncing || self.is_embedding || self.modal_is_loading
     }
 
     /// Show or hide the compact shortcut hints in the status bar (`??`).
@@ -724,7 +883,14 @@ impl App {
                         self.modal_folder_input.pop();
                     }
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL
+                            | KeyModifiers::ALT
+                            | KeyModifiers::SUPER
+                            | KeyModifiers::META,
+                    ) =>
+                {
                     if self.modal_focused_field == 0 {
                         self.modal_url_input.push(c);
                     } else {
@@ -746,7 +912,14 @@ impl App {
                 KeyCode::Backspace => {
                     self.modal_export_path.pop();
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL
+                            | KeyModifiers::ALT
+                            | KeyModifiers::SUPER
+                            | KeyModifiers::META,
+                    ) =>
+                {
                     self.modal_export_path.push(c);
                 }
                 KeyCode::Enter => {
@@ -798,7 +971,14 @@ impl App {
                 KeyCode::Up => {
                     self.sidebar_selected_idx = self.sidebar_selected_idx.saturating_sub(1);
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL
+                            | KeyModifiers::ALT
+                            | KeyModifiers::SUPER
+                            | KeyModifiers::META,
+                    ) =>
+                {
                     self.set_feed_search(|q| q.push(c));
                 }
                 _ => {}
@@ -812,16 +992,25 @@ impl App {
                 KeyCode::Esc => {
                     self.is_searching = false;
                     self.set_search_query(|q| q.clear());
+                    self.record_history();
                 }
                 KeyCode::Enter => {
                     self.is_searching = false;
+                    self.record_history();
                 }
                 KeyCode::Backspace => {
                     self.set_search_query(|q| {
                         q.pop();
                     });
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL
+                            | KeyModifiers::ALT
+                            | KeyModifiers::SUPER
+                            | KeyModifiers::META,
+                    ) =>
+                {
                     self.set_search_query(|q| q.push(c));
                 }
                 _ => {}
@@ -888,6 +1077,7 @@ impl App {
         }
 
         if kb.matches(&key, &kb.search) {
+            self.sync_current_history_entry();
             self.active_pane = ActivePane::ArticleList;
             self.is_searching = true;
             self.set_search_query(|q| q.clear());
@@ -926,6 +1116,34 @@ impl App {
             return;
         }
 
+        if kb.matches(&key, &kb.toggle_sort_order) {
+            self.toggle_sort_order();
+            return;
+        }
+
+        if kb.matches(&key, &kb.embed_and_train) {
+            self.start_embedding_and_scoring(false);
+            return;
+        }
+
+        // Fast 1-9 article rating (0 clears) when browsing or reading articles.
+        // In the Sidebar pane, 1/2/3 retain direct pane focus; Alt+1/2/3 jump from anywhere.
+        if matches!(self.active_pane, ActivePane::ArticleList | ActivePane::Reader)
+            && key.modifiers.is_empty()
+        {
+            match key.code {
+                KeyCode::Char(c @ '1'..='9') => {
+                    self.rate_current_article(Some((c as u8) - b'0'));
+                    return;
+                }
+                KeyCode::Char('0') => {
+                    self.rate_current_article(None);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if kb.matches(&key, &kb.open_browser) {
             self.open_current_article_in_browser();
             return;
@@ -955,6 +1173,16 @@ impl App {
         }
         if kb.matches(&key, &kb.focus_reader) {
             self.active_pane = ActivePane::Reader;
+            return;
+        }
+
+        // Back / forward history
+        if kb.matches(&key, &kb.history_back) {
+            self.navigate_back();
+            return;
+        }
+        if kb.matches(&key, &kb.history_forward) {
+            self.navigate_forward();
             return;
         }
 
@@ -1582,11 +1810,7 @@ impl App {
                     self.active_pane = ActivePane::Reader;
                     self.mark_current_article_read();
                 } else {
-                    self.article_selected_idx = target_idx;
-                    self.reader_scroll_offset = 0;
-                    if self.config.mark_read_on_open {
-                        self.mark_current_article_read();
-                    }
+                    self.select_article_at(target_idx, true);
                 }
             }
         }
@@ -1616,6 +1840,194 @@ impl App {
         }
     }
 
+    fn select_article_at(&mut self, target_idx: usize, auto_mark_read: bool) {
+        if target_idx >= self.visible_len() || target_idx == self.article_selected_idx {
+            return;
+        }
+        self.sync_current_history_entry();
+        self.article_selected_idx = target_idx;
+        self.reader_scroll_offset = 0;
+        if auto_mark_read && self.config.mark_read_on_open {
+            self.mark_current_article_read();
+        }
+        self.record_history();
+    }
+
+    fn capture_history_entry(&self) -> HistoryEntry {
+        HistoryEntry {
+            filter: self.current_filter.clone(),
+            sort_order: self.sort_order,
+            search_query: self.search_query.clone(),
+            article_id: self.selected_article().map(|a| a.id.clone()),
+            article_idx: self.article_selected_idx,
+            reader_scroll_offset: self.reader_scroll_offset,
+        }
+    }
+
+    fn sync_current_history_entry(&mut self) {
+        let selected_id = self.visible_article(self.article_selected_idx).map(|a| a.id.clone());
+        if let Some(current) = self.nav_history.get_mut(self.nav_history_idx) {
+            current.reader_scroll_offset = self.reader_scroll_offset;
+            if current.filter == self.current_filter
+                && current.sort_order == self.sort_order
+                && current.search_query == self.search_query
+                && current.article_id.is_none()
+            {
+                if let Some(id) = selected_id {
+                    current.article_id = Some(id);
+                    current.article_idx = self.article_selected_idx;
+                }
+            }
+        }
+    }
+
+    fn record_history(&mut self) {
+        let entry = self.capture_history_entry();
+        if let Some(current) = self.nav_history.get_mut(self.nav_history_idx) {
+            if current.same_location(&entry) {
+                current.article_idx = entry.article_idx;
+                current.reader_scroll_offset = entry.reader_scroll_offset;
+                return;
+            }
+            self.nav_history.truncate(self.nav_history_idx + 1);
+        }
+        self.nav_history.push(entry);
+        if self.nav_history.len() > MAX_NAV_HISTORY {
+            let overflow = self.nav_history.len() - MAX_NAV_HISTORY;
+            self.nav_history.drain(0..overflow);
+        }
+        self.nav_history_idx = self.nav_history.len().saturating_sub(1);
+    }
+
+    fn sync_sidebar_to_filter(&mut self, filter: &CurrentFilter) {
+        match filter {
+            CurrentFilter::Smart(kind) => {
+                self.current_view_title = kind.title().to_string();
+                if let Some(pos) = self
+                    .sidebar_items
+                    .iter()
+                    .position(|item| matches!(item, SidebarItem::Smart(k, _) if k == kind))
+                {
+                    self.sidebar_selected_idx = pos;
+                }
+            }
+            CurrentFilter::Folder(name) => {
+                self.current_view_title = format!("Folder: {name}");
+                if let Some(pos) = self.sidebar_items.iter().position(|item| {
+                    matches!(item, SidebarItem::FolderHeader { name: n, .. } if n == name)
+                }) {
+                    self.sidebar_selected_idx = pos;
+                }
+            }
+            CurrentFilter::Feed(feed_id) => {
+                self.current_view_title = self
+                    .feeds
+                    .iter()
+                    .find(|f| f.id == *feed_id)
+                    .map(|f| f.title.clone())
+                    .unwrap_or_else(|| "Feed".to_string());
+                if let Some(pos) = self.sidebar_items.iter().position(|item| {
+                    matches!(item, SidebarItem::Feed { feed_id: id, .. } if id == feed_id)
+                }) {
+                    self.sidebar_selected_idx = pos;
+                } else if let Some(folder) = self
+                    .feeds
+                    .iter()
+                    .find(|f| f.id == *feed_id)
+                    .and_then(|f| f.folder.as_deref())
+                {
+                    if let Some(pos) = self.sidebar_items.iter().position(|item| {
+                        matches!(item, SidebarItem::FolderHeader { name, .. } if name == folder)
+                    }) {
+                        self.sidebar_selected_idx = pos;
+                    }
+                }
+            }
+        }
+    }
+
+    fn restore_history_entry(&mut self, entry: &HistoryEntry) {
+        if !self.feed_search_query.is_empty() || self.is_searching_feeds {
+            self.is_searching_feeds = false;
+            self.feed_search_query.clear();
+            self.rebuild_sidebar_items();
+        }
+
+        let filter_or_sort_changed =
+            self.current_filter != entry.filter || self.sort_order != entry.sort_order;
+        let search_changed = self.search_query != entry.search_query;
+
+        self.current_filter = entry.filter.clone();
+        self.sort_order = entry.sort_order;
+        self.search_query = entry.search_query.clone();
+        self.is_searching = false;
+
+        self.sync_sidebar_to_filter(&entry.filter);
+
+        if filter_or_sort_changed {
+            self.reload_articles_keep_read();
+        } else if search_changed {
+            self.recompute_filter();
+            self.invalidate_reader_cache();
+        }
+
+        let visible = self.visible_len();
+        if visible == 0 {
+            self.article_selected_idx = 0;
+            self.article_scroll_offset = 0;
+        } else {
+            let found_pos = entry.article_id.as_ref().and_then(|target_id| {
+                let slice = self.visible_articles();
+                (0..slice.len()).find(|&pos| slice.get(pos).is_some_and(|a| a.id == *target_id))
+            });
+            self.article_selected_idx =
+                found_pos.unwrap_or_else(|| entry.article_idx.min(visible - 1));
+            if filter_or_sort_changed || search_changed {
+                self.article_scroll_offset = 0;
+            } else {
+                self.article_scroll_offset =
+                    self.article_scroll_offset.min(self.article_selected_idx);
+            }
+        }
+
+        self.reader_scroll_offset = entry.reader_scroll_offset;
+        self.invalidate_reader_cache();
+    }
+
+    #[allow(dead_code)]
+    pub fn can_navigate_back(&self) -> bool {
+        self.nav_history_idx > 0
+    }
+
+    #[allow(dead_code)]
+    pub fn can_navigate_forward(&self) -> bool {
+        self.nav_history_idx + 1 < self.nav_history.len()
+    }
+
+    pub fn navigate_back(&mut self) -> bool {
+        if self.nav_history_idx == 0 {
+            self.set_toast("No previous history");
+            return false;
+        }
+        self.sync_current_history_entry();
+        self.nav_history_idx -= 1;
+        let target = self.nav_history[self.nav_history_idx].clone();
+        self.restore_history_entry(&target);
+        true
+    }
+
+    pub fn navigate_forward(&mut self) -> bool {
+        if self.nav_history_idx + 1 >= self.nav_history.len() {
+            self.set_toast("No forward history");
+            return false;
+        }
+        self.sync_current_history_entry();
+        self.nav_history_idx += 1;
+        let target = self.nav_history[self.nav_history_idx].clone();
+        self.restore_history_entry(&target);
+        true
+    }
+
     fn navigate_down(&mut self) {
         match self.active_pane {
             ActivePane::Sidebar => {
@@ -1629,11 +2041,7 @@ impl App {
             }
             ActivePane::ArticleList => {
                 if self.article_selected_idx + 1 < self.visible_len() {
-                    self.article_selected_idx += 1;
-                    self.reader_scroll_offset = 0;
-                    if self.config.mark_read_on_open {
-                        self.mark_current_article_read();
-                    }
+                    self.select_article_at(self.article_selected_idx + 1, true);
                 }
             }
             ActivePane::Reader => {
@@ -1657,11 +2065,7 @@ impl App {
             }
             ActivePane::ArticleList => {
                 if self.article_selected_idx > 0 {
-                    self.article_selected_idx -= 1;
-                    self.reader_scroll_offset = 0;
-                    if self.config.mark_read_on_open {
-                        self.mark_current_article_read();
-                    }
+                    self.select_article_at(self.article_selected_idx - 1, true);
                 }
             }
             ActivePane::Reader => {
@@ -1677,9 +2081,9 @@ impl App {
                 self.apply_sidebar_selection();
             }
             ActivePane::ArticleList => {
-                self.article_selected_idx =
+                let target =
                     (self.article_selected_idx + 6).min(self.visible_len().saturating_sub(1));
-                self.reader_scroll_offset = 0;
+                self.select_article_at(target, false);
             }
             ActivePane::Reader => {
                 self.reader_scroll_offset = self.reader_scroll_offset.saturating_add(15);
@@ -1694,8 +2098,8 @@ impl App {
                 self.apply_sidebar_selection();
             }
             ActivePane::ArticleList => {
-                self.article_selected_idx = self.article_selected_idx.saturating_sub(6);
-                self.reader_scroll_offset = 0;
+                let target = self.article_selected_idx.saturating_sub(6);
+                self.select_article_at(target, false);
             }
             ActivePane::Reader => {
                 self.reader_scroll_offset = self.reader_scroll_offset.saturating_sub(15);
@@ -1714,8 +2118,7 @@ impl App {
                 self.apply_sidebar_selection();
             }
             ActivePane::ArticleList => {
-                self.article_selected_idx = 0;
-                self.reader_scroll_offset = 0;
+                self.select_article_at(0, false);
             }
             ActivePane::Reader => {
                 self.reader_scroll_offset = 0;
@@ -1730,8 +2133,8 @@ impl App {
                 self.apply_sidebar_selection();
             }
             ActivePane::ArticleList => {
-                self.article_selected_idx = self.visible_len().saturating_sub(1);
-                self.reader_scroll_offset = 0;
+                let target = self.visible_len().saturating_sub(1);
+                self.select_article_at(target, false);
             }
             ActivePane::Reader => {
                 self.reader_scroll_offset = self.reader_scroll_offset.saturating_add(100);
@@ -1763,28 +2166,39 @@ impl App {
     }
 
     fn apply_sidebar_selection(&mut self) {
+        self.sync_current_history_entry();
+        let mut changed = false;
         if let Some(item) = self.sidebar_items.get(self.sidebar_selected_idx) {
             match item {
                 SidebarItem::SmartHeader => {}
                 SidebarItem::Smart(kind, _) => {
                     self.current_filter = CurrentFilter::Smart(*kind);
                     self.current_view_title = kind.title().to_string();
+                    if *kind == SmartFeedKind::Recommended {
+                        self.sort_order = ArticleSortOrder::Score;
+                    }
                     self.article_selected_idx = 0;
                     self.reload_articles();
+                    changed = true;
                 }
                 SidebarItem::FolderHeader { name, .. } => {
                     self.current_filter = CurrentFilter::Folder(name.clone());
                     self.current_view_title = format!("Folder: {name}");
                     self.article_selected_idx = 0;
                     self.reload_articles();
+                    changed = true;
                 }
                 SidebarItem::Feed { feed_id, title, .. } => {
                     self.current_filter = CurrentFilter::Feed(feed_id.clone());
                     self.current_view_title = title.clone();
                     self.article_selected_idx = 0;
                     self.reload_articles();
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.record_history();
         }
     }
 
@@ -1833,9 +2247,12 @@ impl App {
 
         self.rebuild_sidebar_items();
 
-        // "All Unread" is the one view whose membership depends on the flag, so
-        // it does need the list rebuilt.
-        if matches!(self.current_filter, CurrentFilter::Smart(SmartFeedKind::AllUnread)) && read {
+        // "All Unread" and "For You" only contain unread items, so rebuild on read.
+        if matches!(
+            self.current_filter,
+            CurrentFilter::Smart(SmartFeedKind::AllUnread | SmartFeedKind::Recommended)
+        ) && read
+        {
             self.reload_articles();
         }
     }
@@ -1880,6 +2297,136 @@ impl App {
 
         let status = if new_starred { "starred ★" } else { "unstarred" };
         self.set_toast(format!("Article {status}"));
+    }
+
+    pub fn rate_current_article(&mut self, rating: Option<u8>) {
+        let Some(src) = self.source_index(self.article_selected_idx) else {
+            return;
+        };
+        let Some(article) = self.articles.get_mut(src) else {
+            return;
+        };
+
+        article.rating = rating;
+        let id = article.id.clone();
+        let _ = self.db.set_article_rating(&id, rating);
+
+        match rating {
+            Some(r) => {
+                let norm = normalize_rating(r);
+                self.set_toast(format!("Rated {r}/9 ({norm:.2})"));
+            }
+            None => {
+                self.set_toast("Cleared article rating");
+            }
+        }
+
+        // Retrain ridge model in the background if embeddings already exist.
+        self.trigger_background_retrain();
+    }
+
+    pub fn toggle_sort_order(&mut self) {
+        self.sync_current_history_entry();
+        self.sort_order = self.sort_order.toggle();
+        self.article_selected_idx = 0;
+        self.article_scroll_offset = 0;
+        self.reload_articles();
+        self.record_history();
+        self.set_toast(format!("Sorted by {}", self.sort_order.label()));
+    }
+
+    pub fn start_embedding_and_scoring(&mut self, quiet: bool) {
+        if self.is_embedding {
+            if !quiet {
+                self.set_toast("Embedding & scoring already in progress...");
+            }
+            return;
+        }
+        self.is_embedding = true;
+        self.embedding_status = Some("Preparing lattice-retrieval...".to_string());
+        if !quiet {
+            self.set_toast("Starting embedding & ridge scoring...");
+        }
+
+        let db = self.db.clone();
+        let tx = self.event_sender.clone();
+        let model_dir = LatticeEmbedder::default_model_dir();
+        let emb_db_dir = self.emb_db_dir.clone();
+        let ridge_path = self.ridge_model_path.clone();
+
+        self.tokio_handle.spawn(async move {
+            let tx_progress = tx.clone();
+            let res = run_full_pipeline(
+                &db,
+                &model_dir,
+                &emb_db_dir,
+                &ridge_path,
+                &RidgeConfig::default(),
+                move |msg| {
+                    let _ = tx_progress.send(AppEvent::EmbeddingProgress(msg));
+                },
+            )
+            .await;
+
+            match res {
+                Ok(summary) => {
+                    let _ = tx.send(AppEvent::EmbeddingFinished {
+                        summary: Some(summary),
+                        error: None,
+                        quiet,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::EmbeddingFinished {
+                        summary: None,
+                        error: Some(err),
+                        quiet,
+                    });
+                }
+            }
+        });
+    }
+
+    fn trigger_background_retrain(&mut self) {
+        if self.is_embedding {
+            return;
+        }
+        let emb_db_dir = self.emb_db_dir.clone();
+        if !emb_db_dir.join("embeddings.vec").is_file() {
+            return;
+        }
+
+        self.is_embedding = true;
+        self.embedding_status = Some("Updating ridge scores...".to_string());
+
+        let db = self.db.clone();
+        let tx = self.event_sender.clone();
+        let ridge_path = self.ridge_model_path.clone();
+
+        self.tokio_handle.spawn_blocking(move || {
+            let res = Int8EmbeddingDb::open(&emb_db_dir, FULL_DIM, MODEL_TAG).and_then(|emb_db| {
+                if emb_db.is_empty() {
+                    return Ok(0);
+                }
+                train_and_score_all(&db, &emb_db, &ridge_path, &RidgeConfig::default())
+                    .map(|s| s.scored_count)
+            });
+
+            match res {
+                Ok(scored) => {
+                    let _ = tx.send(AppEvent::RetrainFinished {
+                        scored,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::RetrainFinished {
+                        scored: 0,
+                        error: Some(err),
+                    });
+                }
+            }
+        });
     }
 
     pub fn mark_all_in_view_read(&mut self) {

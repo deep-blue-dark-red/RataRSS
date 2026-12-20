@@ -20,7 +20,8 @@ use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
 /// Compact shortcut hints shown in the status bar when enabled (`??`).
-const HELP_HINTS: &str = "? help · / config · T theme · a add · r sync · f zen · q quit";
+const HELP_HINTS: &str =
+    "? help · 1-9 rate · S sort · E embed · / config · r sync · q quit";
 
 pub fn render_app(app: &App, frame: &mut Frame) {
     let area = frame.area();
@@ -158,6 +159,7 @@ fn article_list_view(app: &App) -> ArticleListView<'_> {
         show_icons: app.config.show_icons,
         padding: app.config.padding,
         spacing: app.config.article_spacing,
+        sort_order: app.sort_order,
     }
 }
 
@@ -204,6 +206,16 @@ fn render_status_bar(app: &App, area: Rect, buf: &mut Buffer) {
     if let Some(ref msg) = app.toast_message {
         spans.push(Span::styled(
             format!(" {msg} "),
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    } else if app.is_embedding {
+        let spinner = get_spinner_frame(app.tick_count);
+        let status = app
+            .embedding_status
+            .as_deref()
+            .unwrap_or("embedding & scoring");
+        spans.push(Span::styled(
+            format!(" {spinner} {status} "),
             Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
         ));
     } else if app.is_syncing {

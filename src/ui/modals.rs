@@ -487,7 +487,7 @@ impl<'a> ConfigMenuModal<'a> {
         let page_keys = format!("{}, {}", self.config.keybindings.page_down, self.config.keybindings.page_up);
         let jump_keys = format!("{}, {}", self.config.keybindings.jump_top, self.config.keybindings.jump_bottom);
 
-        let bindings: [(&str, &str, &str); 26] = [
+        let bindings: [(&str, &str, &str); 31] = [
             ("Toggle Config Menu", self.config.keybindings.toggle_config.as_str(), "Open / close this popup"),
             ("Quit Application", self.config.keybindings.quit.as_str(), "Exit RataRSS"),
             ("Help / Cheatsheet", self.config.keybindings.help.as_str(), "Open help modal"),
@@ -503,16 +503,21 @@ impl<'a> ConfigMenuModal<'a> {
             ("Toggle Read / Unread", self.config.keybindings.toggle_read.as_str(), "Toggle article read status"),
             ("Mark All Read", self.config.keybindings.mark_all_read.as_str(), "Mark view as read"),
             ("Star / Bookmark", self.config.keybindings.toggle_star.as_str(), "Toggle article starred"),
+            ("Rate Article (1-9, 0 clear)", "1-9, 0", "Supervised label (in list/reader)"),
+            ("Toggle Sort (Newest/Score)", self.config.keybindings.toggle_sort_order.as_str(), "Rank view by ridge score"),
+            ("Embed & Train Scorer", self.config.keybindings.embed_and_train.as_str(), "Embed docs & fit ridge model"),
             ("Open in Browser", self.config.keybindings.open_browser.as_str(), "Open article URL in browser"),
             ("Copy URL", self.config.keybindings.copy_url.as_str(), "Copy article URL to clipboard"),
             ("Next Pane", self.config.keybindings.focus_next_pane.as_str(), "Move focus right"),
             ("Previous Pane", self.config.keybindings.focus_prev_pane.as_str(), "Move focus left"),
-            ("Jump to Feeds / Articles / Reader", "1, 2, 3", "Direct pane focus"),
+            ("Jump to Feeds / Articles / Reader", "1-3 / Alt+1-3", "Direct pane focus"),
+            ("History Back", self.config.keybindings.history_back.as_str(), "Step back in navigation history"),
+            ("History Forward", self.config.keybindings.history_forward.as_str(), "Step forward in navigation history"),
             ("Navigate Down / Up", nav_keys.as_str(), "Scroll / select items"),
             ("Page Down / Up", page_keys.as_str(), "Page scroll"),
             ("Space Scroll / Advance", self.config.keybindings.space_advance.as_str(), "Scroll reader / advance"),
             ("Jump Top / Bottom", jump_keys.as_str(), "Jump to extremes"),
-            ("Resize Panes", "< / > / [ / ] / + / -", "Adjust layout ratios"),
+            ("Resize Panes", "< / > / { / } / + / -", "Adjust layout ratios (Shift+[/])"),
             ("Reset Layout", self.config.keybindings.reset_layout.as_str(), "Reset ratios to defaults"),
         ];
 
@@ -598,17 +603,20 @@ impl<'a> Widget for HelpModal<'a> {
                 ("h / l or Left / Right", "Move focus left / right across panes"),
                 ("1 / 2 / 3", "Direct jump to Sidebar (1), Articles (2), Reader (3)"),
                 ("j / k or Down / Up", "Navigate items in list or scroll reader"),
+                ("Cmd+[ / Cmd+] (or [ / ])", "Navigate back / forward through history"),
+                ("Shift+[ / Shift+]", "Resize article list panel narrower / wider"),
                 ("Space", "Page down reader article / advance to next unread"),
                 ("g / G", "Jump to top / bottom of active pane"),
             ]),
-            ("Article Actions", vec![
-                ("m", "Toggle Read / Unread status for selected article"),
+            ("Article Actions & Scoring", vec![
+                ("1 - 9 / 0", "Rate selected article 1-9 (0 clears) in Articles/Reader"),
+                ("S", "Toggle article sort order between Newest and Ridge Score"),
+                ("E", "Embed new articles (lattice-retrieval) & retrain scorer"),
+                ("m / Shift+M", "Toggle Read / Mark all articles in view as read"),
                 ("s", "Toggle Star / Bookmark for selected article"),
-                ("Shift+M", "Mark all articles in current view as read"),
                 ("o / Enter", "Open article URL in system default browser"),
                 ("y", "Copy article URL to system clipboard"),
-                ("Ctrl+A", "Fuzzy search articles in the current view"),
-                ("Ctrl+F", "Fuzzy search feeds in the sidebar"),
+                ("Ctrl+A / Ctrl+F", "Fuzzy search articles / Fuzzy search feeds"),
             ]),
             ("Configuration & Themes", vec![
                 ("/", "Toggle interactive Configuration Menu popup"),

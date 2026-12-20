@@ -15,7 +15,7 @@ strip = true
 ratatui = { version = "0.29", features = ["all-widgets", "macros"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
 tokio = { version = "1.40", features = ["full"] }
-reqwest = { version = "0.12", features = ["rustls-tls", "gzip", "json"], default-features = false }
+reqwest = { version = "0.12", features = ["rustls-tls", "gzip", "json", "stream"], default-features = false }
 feed-rs = "2.1"
 quick-xml = { version = "0.37", features = ["serialize"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -33,4 +33,8 @@ clap = { version = "4.5", features = ["derive"] }
 futures = "0.3"
 uuid = { version = "1.10", features = ["v4"] }
 zstd = "0.13"
+safetensors = "0.7"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+memmap2 = "0.9"
+rayon = "1.10"
 
